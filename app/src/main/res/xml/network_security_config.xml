@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 极播 is a LAN media player: the user's own WebDAV/NAS sources
+     are overwhelmingly plain HTTP on the home network (router
+     firmware WebDAV on :6086 etc.). Android's default policy
+     (targetSdk 34) denies cleartext, which silently broke both
+     the WebDAV client and the discovery probes (v0.15.64-66 field
+     case — every http probe died at the connection layer).
+     Remote metadata/poster traffic stays on HTTPS URLs; this
+     config only lifts the blanket cleartext denial. -->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="true" />
+</network-security-config>

@@ -1,0 +1,10 @@
+# 复制本文件为 local.properties 并填本机路径（local.properties 已
+# gitignore，绝不入仓）。缺这三项时 debug 构建照常，release 构建
+# 会直接报错说明缺什么。
+#
+# 正式发布 keystore 的路径：
+jibo.storeFile=/path/to/jibo-release.jks
+# 只含签名密码一行的文本文件路径（storePassword 与 keyPassword 同）：
+jibo.storePasswordFile=/path/to/keystore.pass
+# keystore 内的别名：
+jibo.keyAlias=jibo-release

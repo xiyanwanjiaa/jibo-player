@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.Cinema" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">#101216</item>
+        <item name="android:statusBarColor">#101216</item>
+        <item name="android:navigationBarColor">#17191D</item>
+    </style>
+    <style name="Theme.Cinema.Player" parent="android:Theme.Material.NoActionBar.Fullscreen">
+        <item name="android:windowBackground">#000000</item>
+    </style>
+</resources>

@@ -1,0 +1,12 @@
+.gradle/
+gradle-home/
+build/
+app/build/
+archive/
+superseded/
+audit-*/
+*.apk
+*.log
+*.out
+local.properties
+.DS_Store

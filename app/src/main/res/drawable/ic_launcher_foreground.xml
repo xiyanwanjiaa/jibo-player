@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- v0.14 app icon foreground (「极播」 brand): the classic Qvod
+     lightning-bolt mark, vector-redrawn from the original icon's
+     silhouette and flattened — solid white, no gloss highlight, no
+     3D bevel. The bolt leans right (speed); its six points are the
+     canonical bolt skeleton, cleaned to straight segments. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <path
+        android:pathData="M60,22 L33,57 L49,57 L41,86 L77,47 L59,47 Z"
+        android:fillColor="#FFFFFF" />
+</vector>

@@ -1,0 +1,954 @@
+package com.haodaer.cinema
+import com.haodaer.cinema.core.BenchSession
+import com.haodaer.cinema.core.Prefs
+import com.haodaer.cinema.core.VideoItem
+import com.haodaer.cinema.core.Kind
+import com.haodaer.cinema.core.DiagLog
+import com.haodaer.cinema.core.CrashLog
+import com.haodaer.cinema.core.GpuBoost
+
+import android.content.Intent
+import android.net.Uri
+import android.os.Bundle
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.border
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import android.widget.Toast
+import java.io.File
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Article
+import androidx.compose.material.icons.filled.Cloud
+import androidx.compose.material.icons.filled.Computer
+import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.FolderOpen
+import androidx.compose.material.icons.filled.History
+import androidx.compose.material.icons.filled.Home
+import androidx.compose.material.icons.filled.Link
+import androidx.compose.material.icons.filled.MenuBook
+import androidx.compose.material.icons.filled.Movie
+import androidx.compose.material.icons.filled.Person
+import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Storage
+import androidx.compose.material.icons.filled.Tv
+import androidx.compose.material.icons.filled.Wifi
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.tween
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import coil.compose.AsyncImage
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+class MainActivity : ComponentActivity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        // v0.12.1: if the previous run died on an uncaught exception, show
+        // what it was — a screenshot of this dialog pinpoints the crash site.
+        val lastCrash = CrashLog.peek(this)
+        GpuBoost.recoverIfNeeded(this) // v0.15.4: heal a crashed GPU takeover
+        setContent {
+            // v0.9 themes: the whole UI reads MaterialTheme roles; switching
+            // the ColorScheme here re-skins every screen at once.
+            var themeId by remember { mutableIntStateOf(Prefs.themeId(this@MainActivity)) }
+            var crashReport by remember { mutableStateOf(lastCrash) }
+            MaterialTheme(colorScheme = CinemaThemes.byId(themeId).scheme) {
+                CinemaRoot(onThemeSelected = { id ->
+                    themeId = id
+                    Prefs.setThemeId(this@MainActivity, id)
+                })
+                crashReport?.let { report ->
+                    AlertDialog(
+                        onDismissRequest = { crashReport = null; CrashLog.clear(this@MainActivity) },
+                        containerColor = MaterialTheme.colorScheme.surface,
+                        title = { Text("上次打开时崩溃了", color = MaterialTheme.colorScheme.onSurface) },
+                        text = {
+                            // v0.12.2: full recorded stack trace, scrollable —
+                            // one screenshot now carries the complete evidence.
+                            Column(Modifier.verticalScroll(rememberScrollState())) {
+                                Text(
+                                    report,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    fontSize = 10.sp
+                                )
+                            }
+                        },
+                        confirmButton = {
+                            TextButton(onClick = { crashReport = null; CrashLog.clear(this@MainActivity) }) {
+                                Text("知道了", color = MaterialTheme.colorScheme.primary)
+                            }
+                        }
+                    )
+                }
+            }
+        }
+    }
+}
+
+/** [startMs] >= 0 jumps straight there (v0.11 bookmarks); -1 keeps the
+ * normal saved-position behaviour. */
+fun play(context: android.content.Context, item: VideoItem, playlist: List<VideoItem> = listOf(item), startMs: Long = -1L) {
+    val idx = playlist.indexOfFirst { it.uri == item.uri }.coerceAtLeast(0)
+    // v0.14.3: the single play choke point feeds the diagnostic log.
+    DiagLog.log("播放", "发起打开《${item.title}》内核=${when (Prefs.kernel(context)) { 1 -> "IJK"; 2 -> "MPV"; else -> "Exo" }} 队列=${playlist.size}条 第${idx + 1}条")
+    // v0.14: kernel dispatch — the SAME extras drive both player
+    // activities; the IJK kernel is chosen only here (and by the Exo
+    // error dialog's retry button), never mid-playback.
+    val target = when (Prefs.kernel(context)) {
+        1 -> IjkPlayerActivity::class.java
+        2 -> MpvPlayerActivity::class.java
+        else -> PlayerActivity::class.java
+    }
+    val i = Intent(context, target).apply {
+        putExtra("uri", item.uri); putExtra("title", item.title); putExtra("sourceId", item.sourceId)
+        putStringArrayListExtra("epUris", ArrayList(playlist.map { it.uri }))
+        putStringArrayListExtra("epTitles", ArrayList(playlist.map { it.title }))
+        // v0.14.6: scanned file sizes ride along so the player pages
+        // can derive an average bitrate (size ÷ duration, labelled
+        // 約） when a container carries no nominal bitrate.
+        putExtra("epSizes", playlist.map { it.sizeBytes }.toLongArray())
+        putExtra("epIndex", idx)
+        putExtra("isEpisode", item.kind == Kind.EPISODE)
+        putExtra("startMs", startMs)
+    }
+    context.startActivity(i)
+}
+
+/** v0.15.20: benchmark launch — same extras as play(), but the
+ * kernel is chosen by the bench stage (NOT the Prefs kernel),
+ * the queue is the single item, and the "bench" extra arms the
+ * stage in the target activity. */
+fun playBench(context: android.content.Context, item: VideoItem, kernel: Int, startMs: Long) {
+    val target = when (kernel) {
+        1 -> IjkPlayerActivity::class.java
+        2 -> MpvPlayerActivity::class.java
+        else -> PlayerActivity::class.java
+    }
+    val i = Intent(context, target).apply {
+        putExtra("uri", item.uri); putExtra("title", item.title); putExtra("sourceId", item.sourceId)
+        putStringArrayListExtra("epUris", arrayListOf(item.uri))
+        putStringArrayListExtra("epTitles", arrayListOf(item.title))
+        putExtra("epSizes", longArrayOf(item.sizeBytes))
+        putExtra("epIndex", 0)
+        putExtra("isEpisode", item.kind == Kind.EPISODE)
+        putExtra("startMs", startMs)
+        putExtra("bench", true)
+    }
+    context.startActivity(i)
+}
+
+private val YEAR_RE = Regex("(19|20)\\d{2}")
+fun yearOf(title: String): String? = YEAR_RE.find(title)?.value
+
+
+@Composable
+fun CinemaRoot(onThemeSelected: (Int) -> Unit) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var tab by remember { mutableIntStateOf(0) }
+    // v0.15.94: tab-switch settle fade — the incoming page fades
+    // in from 55% over 160ms. A graphicsLayer alpha on the content
+    // box only (wallpaper stays solid); no list/scroll animation
+    // anywhere, per the user's performance ruling.
+    val tabFade = remember { Animatable(1f) }
+    LaunchedEffect(tab) {
+        tabFade.snapTo(0.55f)
+        tabFade.animateTo(1f, tween(160))
+    }
+    var sources by remember {
+        // migrate the v0.1 single local folder into a source entry
+        val loaded = Sources.load(context).toMutableList()
+        if (loaded.isEmpty()) {
+            Prefs.folderUri(context)?.let { old ->
+                loaded += MediaSource(Sources.newId(), SourceType.LOCAL, "本地文件夹", old.toString())
+                Sources.save(context, loaded)
+            }
+        }
+        mutableStateOf(loaded.toList())
+    }
+    // v0.15.18: the built-in 本机视频 source is NOT part of the
+    // persisted `sources` state (persist() must never write it);
+    // it joins the EFFECTIVE list while its switch is on, and
+    // every consumer below (scan, shelves, detail, prefetch)
+    // reads allSources.
+    var deviceEnabled by remember { mutableStateOf(Prefs.deviceSourceEnabled(context)) }
+    val allSources = if (deviceEnabled) listOf(Sources.deviceSource()) + sources else sources
+    var items by remember { mutableStateOf<List<VideoItem>>(emptyList()) }
+    // v0.14.4: probed durations (DurationCache) for the 时长 sort.
+    var durations by remember { mutableStateOf(DurationCache.load(context)) }
+    // v0.14.4: background duration filler. The 时长 sort reads the
+    // cache; unprobed items are absent there and sink. Probing
+    // reuses CoverArt.techInfo — the same retriever bridges as the
+    // frame grabs — sequentially in the background; every hit is
+    // persisted by techInfo itself, so the fill survives restarts
+    // and never repeats. Publishing per hit lets an open grid
+    // settle live instead of jumping once at the end.
+    LaunchedEffect(items) {
+        if (items.isEmpty()) return@LaunchedEffect
+        val missing = items.filter { durations[it.uri] == null }
+        if (missing.isEmpty()) return@LaunchedEffect
+        withContext(Dispatchers.IO) {
+            for (item in missing) {
+                try {
+                    val src = allSources.firstOrNull { it.id == item.sourceId }
+                    val ti = CoverArt.techInfo(context, item, src)
+                    if (ti != null && ti.durationMs > 0) {
+                        withContext(Dispatchers.Main) {
+                            durations = DurationCache.load(context)
+                        }
+                    }
+                } catch (e: Exception) {
+                    if (e is kotlinx.coroutines.CancellationException) throw e
+                    // A failed probe leaves the item uncached; the
+                    // next scan's pass tries again.
+                }
+            }
+        }
+    }
+    var progress by remember { mutableStateOf<List<ProgressEntity>>(emptyList()) }
+    // v0.11 library state: full progress map (watched computation) +
+    // favorites + watched overrides from the JSON state file.
+    var progressAll by remember { mutableStateOf<Map<String, ProgressEntity>>(emptyMap()) }
+    var favorites by remember { mutableStateOf(ItemState.favorites(context)) }
+    var watchedOv by remember { mutableStateOf(ItemState.watchedOverrides(context)) }
+    // v0.12: local user ratings (per-uri key -> stars).
+    var ratings by remember { mutableStateOf(ItemState.ratings(context)) }
+    // v0.14.3: 观看历史 is a bottom-nav tab now (was a Mine-page
+    // overlay); the 夯爆了 hall is the ratings tab's child page.
+    var haoOpen by remember { mutableStateOf(false) }
+    var diagOpen by remember { mutableStateOf(false) }
+    var aboutOpen by remember { mutableStateOf(false) }
+    // v0.14.4: in-app tutorial page （我的 → 使用教程）.
+    var tutorialOpen by remember { mutableStateOf(false) }
+    var scanning by remember { mutableStateOf(false) }
+    var errors by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
+    // v0.11 navigation: detail page + search overlay (replaces the old
+    // in-screen show browser; Back from a show detail lands on 剧集 tab).
+    var detail by remember { mutableStateOf<DetailTarget?>(null) }
+    // v0.15.52: shelf scroll/filter snapshots are owned HERE, at shell
+    // level; each shelf screen writes (index, offset) + filter on
+    // dispose and re-enters at the saved spot. (.51 kept a
+    // rememberSaveable LazyGridState inside the screens; in the field
+    // it restored on neither the detail-only nor the play path.)
+    var shelfScroll by rememberSaveable { mutableStateOf<Map<String, Pair<Int, Int>>>(emptyMap()) }
+    var shelfFilters by rememberSaveable { mutableStateOf<Map<String, Int>>(emptyMap()) }
+    var searchOpen by remember { mutableStateOf(false) }
+    var showSmbDialog by remember { mutableStateOf(false) }
+    var showDavDialog by remember { mutableStateOf(false) }
+    var showBrowser by remember { mutableStateOf(false) }
+    // v0.14: `items` is DERIVED from the raw scan output by
+    // LibraryRules (manual pins + per-item kind overrides), so a pin
+    // or override change re-derives the library without re-walking
+    // the transports.
+    var rawItems by remember { mutableStateOf<List<VideoItem>>(emptyList()) }
+    // v0.14 (B/E/F): browse target + the shared add flow state. Every
+    // page's 「添加」 opens the same chooser; the page only decides
+    // the default kind (主页 AUTO / 电影页 MOVIE / 剧集页 SHOW).
+    var browseSource by remember { mutableStateOf<MediaSource?>(null) }
+    var showAddChooser by remember { mutableStateOf(false) }
+    var showManualDialog by remember { mutableStateOf(false) }
+    var addKindDefault by remember { mutableStateOf(SourceKind.AUTO) }
+    var pendingLocalKind by remember { mutableStateOf(SourceKind.AUTO) }
+    // v0.14 (D): long-press kind menu target — label to items.
+    var kindMenu by remember { mutableStateOf<Pair<String, List<VideoItem>>?>(null) }
+    // v0.14.3: custom wallpaper behind the main tab pages. The version
+    // tick re-reads the imported file after the Mine page changes it;
+    // the theme def is re-read from Prefs on every recomposition (a
+    // theme switch flows through MainActivity's state, which recomposes
+    // this whole subtree with the fresh pref already written).
+    var wallpaperVer by remember { mutableIntStateOf(0) }
+    val wallpaperFile = remember(wallpaperVer) { Wallpaper.current(context) }
+    // v0.14.5: wallpaper 雾化 level rides the same version tick —
+    // the Mine page bumps wallpaperVer on a level change and this
+    // re-reads the pref, so the new blur applies immediately.
+    val wallpaperBlur = remember(wallpaperVer) { Prefs.wallpaperBlurLevel(context) }
+    val themeDef = CinemaThemes.byId(Prefs.themeId(context))
+
+    fun applyRules() {
+        items = LibraryRules.apply(context, rawItems)
+    }
+
+    /** F: the one add entry behind every page's 「添加」 button. */
+    fun openAdd(defaultKind: SourceKind) {
+        addKindDefault = defaultKind
+        pendingLocalKind = defaultKind
+        showAddChooser = true
+    }
+
+    fun persist(list: List<MediaSource>) {
+        sources = list
+        Sources.save(context, list)
+        // v0.14.1: every SMB source saved with credentials also
+        // feeds the per-host reuse store (SmbCreds), whichever add
+        // flow it came through.
+        for (s in list) {
+            if (s.type == SourceType.SMB && s.user.isNotEmpty()) {
+                parseSmbRoot(s.root)?.let { r ->
+                    SmbCreds.remember(context, r.host, r.share, s.user, s.pass)
+                }
+            }
+        }
+    }
+
+    /** EmptyState's recommended first step: one tap registers an
+     * app-made test folder as a local source — no system picker —
+     * so a brand-new library stops being source-less and every tab
+     * (above all 我的) unlocks. The folder lives in the
+     * app-specific directory, so it needs no storage permission;
+     * Scanner walks absolute-path LOCAL roots with java.io.File
+     * (see Scanner.scanLocalFiles). The 我的 / home add-local
+     * entries keep using the system picker — this one-tap path is
+     * wired to the EmptyState guide only. */
+    fun addTestFolder() {
+        val dir = File(context.getExternalFilesDir(null) ?: context.filesDir, "jibo-test")
+        dir.mkdirs()
+        // Preset sample clip: the folder arrives playable, so a
+        // first-run user can try playback and the perf HUD before
+        // adding a real source. Re-dropped if it was deleted.
+        try {
+            val sample = File(dir, "极播测试片.mp4")
+            if (!sample.exists()) {
+                context.assets.open("sample/jibo_test.mp4").use { input ->
+                    sample.outputStream().use { output -> input.copyTo(output) }
+                }
+            }
+        } catch (_: Exception) { }
+        val root = dir.absolutePath
+        if (sources.any { it.type == SourceType.LOCAL && it.root == root }) {
+            Toast.makeText(context, "测试文件夹已经加过了", Toast.LENGTH_SHORT).show()
+            return
+        }
+        persist(sources + MediaSource(
+            "test-folder", SourceType.LOCAL, "测试文件夹", root,
+            kind = SourceKind.AUTO
+        ))
+        // persist() swaps the sources state and the
+        // LaunchedEffect(sources) fires the rescan — the same flow
+        // the picker callback and every other add path ride.
+        Toast.makeText(context, "已添加测试文件夹，把视频放进去就能播；真正的片源在『我的』里加", Toast.LENGTH_LONG).show()
+    }
+
+    /** E: hand-typed smb:// or http(s):// single file / folder. Blank
+     * credentials borrow the per-host store (SmbCreds, which itself
+     * falls back to a same-host source) — entered once, reused. */
+    fun addManualUrl(url: String, user: String, pass: String, kind: SourceKind) {
+        val parsed = Uri.parse(url)
+        var usr = user
+        var pwd = pass
+        if (usr.isEmpty() && parsed.host != null) {
+            SmbCreds.lookup(context, parsed.host!!, null)
+                ?.let { usr = it.first; pwd = it.second }
+        }
+        val pathLabel = Uri.decode(parsed.path.orEmpty()).trim('/')
+        val label = (parsed.host ?: url) + if (pathLabel.isEmpty()) "" else " / $pathLabel"
+        val type = if (url.startsWith("smb://", true)) SourceType.SMB else SourceType.WEBDAV
+        persist(sources + MediaSource(Sources.newId(), type, label, url, usr, pwd, kind))
+        Toast.makeText(context, "已添加，正在扫描", Toast.LENGTH_SHORT).show()
+    }
+
+    /** The play queue for [item] — v0.12.3: delegates to the single
+     * shared builder (PlayQueue): shows aggregate by show, everything
+     * else queues its whole folder. Every play entry point in the app
+     * converges on it. */
+    fun playlistFor(item: VideoItem): List<VideoItem> = PlayQueue.queueFor(items, item)
+
+    fun rescan() {
+        if (allSources.isEmpty()) {
+            rawItems = emptyList()
+            items = LibraryRules.apply(context, emptyList())
+            errors = emptyMap()
+            return
+        }
+        DiagLog.log("扫描", "开始：${allSources.size} 个源")
+        scanning = true
+        scope.launch {
+            // v0.12.1: the whole scan + post-processing runs guarded — an
+            // uncaught failure here used to be able to take the app down
+            // seconds after launch; worst case now is a stale library.
+            try {
+                val all = mutableListOf<VideoItem>()
+                val errs = mutableMapOf<String, String>()
+                // v0.14 (G②): directories a walk had to skip are
+                // counted across sources and reported, not silently
+                // swallowed (previously one bad directory voided its
+                // whole source AND said nothing).
+                var skippedTotal = 0
+                for (s in allSources) {
+                    try {
+                        val outcome = withContext(Dispatchers.IO) { Scanner.scanSource(context, s) }
+                        all += outcome.items
+                        skippedTotal += outcome.skippedDirs
+                    } catch (e: Exception) {
+                        errs[s.id] = if (s.type == SourceType.SMB) SmbErrors.display(e)
+                                     else e.message ?: "连接失败"
+                    }
+                }
+                rawItems = all
+                items = LibraryRules.apply(context, all).sortedByDescending { it.modified }
+                errors = errs
+                DiagLog.log(
+                    "扫描",
+                    "结束：条目=${items.size} 跳过目录=$skippedTotal 失败源=${errs.size}" +
+                        errs.entries.joinToString("") { (id, msg) ->
+                            " [${allSources.firstOrNull { it.id == id }?.name ?: id}: $msg]"
+                        }
+                )
+                if (skippedTotal > 0) {
+                    Toast.makeText(
+                        context, "扫描完成：跳过 $skippedTotal 个目录（读取失败）",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
+                progress = AppDb.get(context).progressDao().continueWatching()
+                progressAll = AppDb.get(context).progressDao().all().associateBy { it.uri }
+                favorites = ItemState.favorites(context)
+                watchedOv = ItemState.watchedOverrides(context)
+                // Poster prefetch (v0.8): warm the cover cache in the
+                // background so the wall opens with posters already in
+                // place. v0.14.8: parallel fan-out under the shared
+                // resolve gate, yields during playback. v0.14.9: the
+                // whole library, not just 30 recent — cached items are
+                // skipped inside prefetch, so a warm library costs a
+                // stat per item and nothing more.
+                val recent = items
+                val srcs = allSources
+                scope.launch {
+                    try { CoverArt.prefetch(context, recent, srcs) } catch (_: Exception) {}
+                    // v0.14: keep the image caches inside the user's
+                    // cap after new art lands (background IO, LRU by
+                    // entry unit — never blocks the scan or the wall).
+                    try {
+                        withContext(Dispatchers.IO) { CacheMgmt.enforceImageCap(context) }
+                    } catch (_: Exception) {}
+                }
+            } catch (e: Exception) {
+                if (e is kotlinx.coroutines.CancellationException) throw e
+            } finally {
+                scanning = false
+            }
+        }
+    }
+    /** Re-read library state (progress map + favorites + watched
+     * overrides) after detail-page mutations or a playback session. */
+    fun refreshLibraryState() {
+        // v0.12.1: guarded — this runs on every ON_RESUME.
+        try {
+            favorites = ItemState.favorites(context)
+            watchedOv = ItemState.watchedOverrides(context)
+            ratings = ItemState.ratings(context)
+        } catch (_: Exception) {
+        }
+        scope.launch {
+            try {
+                progress = AppDb.get(context).progressDao().continueWatching()
+                progressAll = AppDb.get(context).progressDao().all().associateBy { it.uri }
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    LaunchedEffect(sources, deviceEnabled) { rescan() }
+    LaunchedEffect(tab) {
+        // v0.12.1: guarded — a Room read failure must not crash the shell.
+        try {
+            progress = AppDb.get(context).progressDao().continueWatching()
+            progressAll = AppDb.get(context).progressDao().all().associateBy { it.uri }
+        } catch (e: Exception) {
+            if (e is kotlinx.coroutines.CancellationException) throw e
+        }
+    }
+    // Returning from the player (or detail mutations elsewhere) refreshes
+    // watched badges without a full rescan — same ON_RESUME pattern the
+    // Mine page uses for power records.
+    DisposableEffect(Unit) {
+        val activity = context as? android.app.Activity
+        val lifecycle = (activity as? androidx.lifecycle.LifecycleOwner)?.lifecycle
+        val obs = androidx.lifecycle.LifecycleEventObserver { _, event ->
+            if (event == androidx.lifecycle.Lifecycle.Event.ON_RESUME) refreshLibraryState()
+        }
+        lifecycle?.addObserver(obs)
+        onDispose { lifecycle?.removeObserver(obs) }
+    }
+
+    val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
+        if (uri != null) {
+            try {
+                context.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            } catch (_: Exception) {}
+            persist(sources + MediaSource(
+                Sources.newId(), SourceType.LOCAL, "本地文件夹", uri.toString(),
+                kind = pendingLocalKind
+            ))
+        }
+    }
+
+    Scaffold(
+        containerColor = MaterialTheme.colorScheme.background,
+        bottomBar = {
+            NavigationBar(containerColor = MaterialTheme.colorScheme.surface) {
+                // v0.14.3: six tabs, self-drawn icons (NavIcons.kt),
+                // each with its own FIXED color (independent of the
+                // theme): selected = full color for icon + label with
+                // a low-alpha pill of the same hue; unselected = the
+                // same hue at low alpha instead of the old stock grey.
+                data class NavTab(val label: String, val icon: androidx.compose.ui.graphics.vector.ImageVector, val color: Color)
+                val tabs = listOf(
+                    NavTab("主页", NavIconHome, Color(0xFF4FC3F7)),
+                    NavTab("电影", NavIconFilm, Color(0xFFF85A0C)),
+                    NavTab("剧集", NavIconTv, Color(0xFFB388FF)),
+                    NavTab("历史", NavIconClock, Color(0xFF4DD0E1)),
+                    NavTab("评分", NavIconStar, Color(0xFFFFCA28)),
+                    NavTab("我的", NavIconPerson, Color(0xFFEC407A))
+                )
+                tabs.forEachIndexed { idx, t ->
+                    // v0.15.26: hand-rolled tab item. The stock
+                    // NavigationBarItem kept painting a dark 64x32
+                    // indicator pill behind our tile on the user's
+                    // device even with indicatorColor = Transparent
+                    // (two field screenshots), so the item is now a
+                    // plain clickable column — tile + label, nothing
+                    // else in the stack that could paint behind it.
+                    // v0.14.1: a tab tap is the universal escape — it
+                    // clears EVERY full-screen state the content
+                    // `when` ranks above the tabs.
+                    val interaction = remember { androidx.compose.foundation.interaction.MutableInteractionSource() }
+                    Column(
+                        Modifier.weight(1f).fillMaxHeight()
+                            .clickable(
+                                interactionSource = interaction,
+                                indication = null
+                            ) {
+                                tab = idx
+                                detail = null
+                                searchOpen = false
+                                aboutOpen = false
+                                haoOpen = false
+                                diagOpen = false
+                                browseSource = null
+                                showBrowser = false
+                            },
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.Center
+                    ) {
+                        Box(
+                            Modifier.size(width = 46.dp, height = 30.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(if (tab == idx) t.color else t.color.copy(alpha = 0.16f)),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                t.icon, contentDescription = t.label,
+                                tint = if (tab == idx) Color.White else t.color,
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
+                        Spacer(Modifier.height(3.dp))
+                        Text(
+                            t.label,
+                            color = if (tab == idx) t.color else t.color.copy(alpha = 0.55f),
+                            fontSize = 12.sp
+                        )
+                    }
+                }
+            }
+        }
+    ) { padding ->
+        Box(Modifier.fillMaxSize().padding(padding)) {
+            // v0.14.3: wallpaper layer — composed ONLY while a main-tab
+            // branch (主页/电影/剧集/历史/评分/我的/夯， or the empty
+            // state) is on screen. Browse / detail / search / about
+            // are full-screen branches whose look must not change
+            // (the detail page has its own blurred backdrop), so the
+            // layer simply isn't there under them.
+            val onMainPages = detail == null && browseSource == null && !showBrowser &&
+                !searchOpen && !aboutOpen && !diagOpen
+            if (onMainPages) {
+                WallpaperBackground(file = wallpaperFile, themeId = themeDef.id, isLight = themeDef.isLight, blurLevel = wallpaperBlur)
+            }
+            Box(Modifier.fillMaxSize().graphicsLayer { alpha = tabFade.value }) {
+            when {
+                showBrowser -> SmbBrowser(
+                    onDone = { s -> persist(sources + s); showBrowser = false },
+                    onCancel = { showBrowser = false },
+                    defaultKind = addKindDefault
+                )
+                browseSource != null -> BrowseScreen(
+                    source = browseSource!!,
+                    onBack = { browseSource = null },
+                    onPlay = { item, playlist -> play(context, item, playlist) },
+                    onPinned = { applyRules() }
+                )
+                detail != null -> DetailScreen(
+                    target = detail!!,
+                    items = items,
+                    sources = allSources,
+                    progressAll = progressAll,
+                    favorites = favorites,
+                    watchedOv = watchedOv,
+                    onBack = { detail = null },
+                    onPlay = { item, playlist, startMs -> play(context, item, playlist, startMs) },
+                    onBench = { item ->
+                        // Bench from the saved position when the
+                        // segment fits; a nearly-finished item
+                        // benches from 0 (each stage then stops at
+                        // the end-of-item, noted on the card).
+                        val p = progressAll[item.uri]
+                        val startMs = if (p != null && p.durationMs > 0 &&
+                            p.positionMs > 0 && p.positionMs < p.durationMs - 70_000
+                        ) p.positionMs else 0L
+                        BenchSession.start(context, item, startMs)
+                        playBench(context, item, 0, startMs)
+                    },
+                    onMutated = { refreshLibraryState() },
+                    onKindChanged = { applyRules() }
+                )
+                searchOpen -> SearchScreen(
+                    items = items,
+                    sources = allSources,
+                    favorites = favorites,
+                    watchedOv = watchedOv,
+                    progressAll = progressAll,
+                    onBack = { searchOpen = false },
+                    onOpen = { t -> detail = t; searchOpen = false },
+                    onPlay = { item, playlist -> play(context, item, playlist) },
+                    ratings = ratings
+                )
+                aboutOpen -> AboutScreen(onBack = { aboutOpen = false })
+                diagOpen -> DiagLogScreen(onBack = { diagOpen = false })
+                tutorialOpen -> TutorialScreen(onBack = { tutorialOpen = false })
+                haoOpen -> HaoScreen(
+                    items = items,
+                    sources = allSources,
+                    ratings = ratings,
+                    favorites = favorites,
+                    watchedOv = watchedOv,
+                    progressAll = progressAll,
+                    onBack = { haoOpen = false },
+                    onOpenDetail = { detail = it },
+                    onPlay = { item -> play(context, item, playlistFor(item)) },
+                    scrollKey = "hao", savedScroll = shelfScroll, onScrollSave = { k, p -> shelfScroll = shelfScroll + (k to p) }
+                )
+                // The zero-library guide owns only the content tabs:
+                // 历史/评分/我的 must stay reachable with an empty
+                // library (backup restore and the tutorial live in
+                // 我的) — an unscoped branch here made every bottom-
+                // nav tap a no-op on this screen (field report,
+                // 2026-11-03).
+                (allSources.isEmpty() || (sources.isEmpty() && items.isEmpty())) && tab in 0..2 -> EmptyState(
+                    onLocal = { addTestFolder() },
+                    onSmb = { addKindDefault = SourceKind.AUTO; showSmbDialog = true },
+                    onDav = { addKindDefault = SourceKind.AUTO; showDavDialog = true },
+                    onNetwork = { addKindDefault = SourceKind.AUTO; showBrowser = true },
+                    onManual = { addKindDefault = SourceKind.AUTO; showManualDialog = true }
+                )
+                tab == 0 -> HomeScreen(
+                    items, progress, scanning, allSources,
+                    favorites = favorites, watchedOv = watchedOv, progressAll = progressAll,
+                    ratings = ratings,
+                    onPlay = { play(context, it, playlistFor(it)) },
+                    onOpenDetail = { detail = it },
+                    onOpenSearch = { searchOpen = true },
+                    onAdd = { openAdd(SourceKind.AUTO) },
+                    onLongPressItems = { label, list -> kindMenu = label to list },
+                    scrollKey = "home", savedScroll = shelfScroll, onScrollSave = { k, p -> shelfScroll = shelfScroll + (k to p) }, savedFilters = shelfFilters, onFilterSave = { k, v -> shelfFilters = shelfFilters + (k to v) }
+                )
+                tab == 1 -> MovieScreen(
+                    items.filter { it.kind == Kind.MOVIE }, allSources,
+                    library = items,
+                    favorites = favorites, watchedOv = watchedOv, progressAll = progressAll,
+                    ratings = ratings, durations = durations,
+                    onOpenDetail = { detail = it },
+                    onPlay = { play(context, it, playlistFor(it)) },
+                    onAdd = { openAdd(SourceKind.MOVIE) },
+                    onLongPressItems = { label, list -> kindMenu = label to list },
+                    scrollKey = "movie", savedScroll = shelfScroll, onScrollSave = { k, p -> shelfScroll = shelfScroll + (k to p) }, savedFilters = shelfFilters, onFilterSave = { k, v -> shelfFilters = shelfFilters + (k to v) }
+                )
+                tab == 2 -> ShowScreen(
+                    items.filter { it.kind == Kind.EPISODE }, allSources,
+                    favorites = favorites, watchedOv = watchedOv, progressAll = progressAll,
+                    ratings = ratings, durations = durations,
+                    onOpenShow = { detail = DetailTarget.Show(it.name, it.sourceId) },
+                    onPlay = { item, eps -> play(context, item, eps) },
+                    onAdd = { openAdd(SourceKind.SHOW) },
+                    onLongPressItems = { label, list -> kindMenu = label to list },
+                    scrollKey = "show", savedScroll = shelfScroll, onScrollSave = { k, p -> shelfScroll = shelfScroll + (k to p) }, savedFilters = shelfFilters, onFilterSave = { k, v -> shelfFilters = shelfFilters + (k to v) }
+                )
+                // v0.14.3: history is a tab now (same screen, same
+                // behavior; its 返回 lands back on the home tab).
+                tab == 3 -> HistoryScreen(
+                    items = items,
+                    sources = allSources,
+                    onBack = { tab = 0 },
+                    onPlay = { item, startMs -> play(context, item, playlistFor(item), startMs) },
+                    onChanged = { refreshLibraryState() }
+                )
+                // v0.14.3: ratings tab — rated movies + episodes by
+                // star group; the 5-star tier lives in the 夯 hall.
+                tab == 4 -> RatingsScreen(
+                    items = items,
+                    sources = allSources,
+                    ratings = ratings,
+                    favorites = favorites,
+                    watchedOv = watchedOv,
+                    progressAll = progressAll,
+                    onOpenDetail = { detail = it },
+                    onPlay = { item -> play(context, item, playlistFor(item)) },
+                    onOpenHao = { haoOpen = true },
+                    scrollKey = "ratings", savedScroll = shelfScroll, onScrollSave = { k, p -> shelfScroll = shelfScroll + (k to p) }
+                )
+                else -> MineScreen(
+                    sources = sources,
+                    errors = errors,
+                    scanning = scanning,
+                    deviceEnabled = deviceEnabled,
+                    onToggleDevice = { v ->
+                        Prefs.setDeviceSourceEnabled(context, v)
+                        deviceEnabled = v
+                    },
+                    onAddLocal = { pendingLocalKind = SourceKind.AUTO; picker.launch(null) },
+                    onAddSmb = { addKindDefault = SourceKind.AUTO; showSmbDialog = true },
+                    onAddDav = { addKindDefault = SourceKind.AUTO; showDavDialog = true },
+                    onBrowseNetwork = { addKindDefault = SourceKind.AUTO; showBrowser = true },
+                    onBrowseSource = { browseSource = it },
+                    onChangeKind = { s, k -> persist(sources.map { if (it.id == s.id) it.copy(kind = k) else it }) },
+                    onDelete = { s ->
+                        // v0.14.7: deleting a source takes its manual
+                        // pins with it — pins used to survive every
+                        // rescan, so content outlived its source
+                        // ("删了源内容还在"). Match = pinned from the
+                        // source, or uri under its FULL root path.
+                        // Exclusion records under the source go too
+                        // (dead records once the source is gone).
+                        // This is NOT the exclusion mechanism: that
+                        // one is "source stays, content goes".
+                        val removedPins = ManualPins.removeIf(context) {
+                            SourcePaths.belongsToSource(it, s, sources.map { x -> x.id }.toSet())
+                        }
+                        HiddenPaths.clearUnderSource(context, s)
+                        // The preset test folder is app-owned: its
+                        // delete takes the on-disk folder (sample
+                        // clip included) with the source entry.
+                        // Real sources never touch user files.
+                        if (s.id == "test-folder") {
+                            try { File(s.root).deleteRecursively() } catch (_: Exception) { }
+                        }
+                        persist(sources.filter { it.id != s.id })
+                        if (s.id == "test-folder") {
+                            Toast.makeText(context, "测试文件夹已删除", Toast.LENGTH_SHORT).show()
+                        }
+                        if (removedPins > 0) {
+                            Toast.makeText(
+                                context,
+                                "已一并移除该源的 $removedPins 个手动添加条目",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        }
+                    },
+                    onRescan = { rescan() },
+                    onClearProgress = {
+                        scope.launch {
+                            try {
+                                AppDb.get(context).progressDao().clearAll()
+                                progress = emptyList()
+                                progressAll = emptyMap()
+                            } catch (_: Exception) {
+                            }
+                        }
+                    },
+                    onThemeSelected = onThemeSelected,
+                    onOpenAbout = { aboutOpen = true },
+                    onOpenDiag = { diagOpen = true },
+                    onOpenTutorial = { tutorialOpen = true },
+                    onWallpaperChanged = { wallpaperVer++ },
+                    onHiddenRestored = { applyRules() }
+                )
+            }
+            }
+        }
+    }
+
+    if (showSmbDialog) {
+        SmbSourceDialog(
+            onDismiss = { showSmbDialog = false },
+            onAdd = { s -> persist(sources + s); showSmbDialog = false },
+            defaultKind = addKindDefault
+        )
+    }
+    if (showDavDialog) {
+        DavSourceDialog(
+            onDismiss = { showDavDialog = false },
+            onAdd = { s -> persist(sources + s); showDavDialog = false },
+            defaultKind = addKindDefault
+        )
+    }
+    // v0.14 (F): the shared add chooser behind every page's 「添加」.
+    if (showAddChooser) {
+        AddSourceChooser(
+            defaultKind = addKindDefault,
+            sources = allSources,
+            onDismiss = { showAddChooser = false },
+            onLocal = { showAddChooser = false; picker.launch(null) },
+            onNetwork = { showAddChooser = false; showBrowser = true },
+            onSmb = { showAddChooser = false; showSmbDialog = true },
+            onDav = { showAddChooser = false; showDavDialog = true },
+            onManual = { showAddChooser = false; showManualDialog = true },
+            onBrowseSource = { s -> showAddChooser = false; browseSource = s }
+        )
+    }
+    if (showManualDialog) {
+        ManualUrlDialog(
+            defaultKind = addKindDefault,
+            onDismiss = { showManualDialog = false },
+            onConfirm = { url, user, pass, kind ->
+                showManualDialog = false
+                addManualUrl(url, user, pass, kind)
+            }
+        )
+    }
+    // v0.14 (D): long-press kind menu for library posters.
+    kindMenu?.let { (label, targets) ->
+        // v0.14.7: removal is by FOLDER PATH, not per item — the row
+        // names the unit and the full affected count, so a folder
+        // shared with unrelated files never surprises. The count is
+        // computed against the whole visible library.
+        val removeFolders = targets.map { HiddenPaths.folderOf(it.uri) }
+            .filter { it.isNotEmpty() }.distinct()
+        val removeCount = items.count { candidate ->
+            removeFolders.any { HiddenPaths.isUnderFolder(candidate.uri, it) }
+        }
+        val titleText = if (targets.size > 1) {
+            val unit = if (targets.all {
+                    it.kind == Kind.EPISODE || Scanner.showNameOf(it.title) != null
+                }) "集" else "条"
+            "《$label》共 ${targets.size} $unit"
+        } else "《$label》"
+        AlertDialog(
+            onDismissRequest = { kindMenu = null },
+            containerColor = MaterialTheme.colorScheme.surface,
+            title = { Text(titleText, color = MaterialTheme.colorScheme.onSurface, maxLines = 2, overflow = TextOverflow.Ellipsis) },
+            text = {
+                Column {
+                    TextButton(onClick = {
+                        kindMenu = null
+                        val first = targets.first()
+                        play(context, first, if (targets.size > 1) targets else playlistFor(first))
+                    }) { Text("直接播放", color = MaterialTheme.colorScheme.primary, fontSize = 16.sp) }
+                    TextButton(onClick = {
+                        targets.forEach { KindOverrides.set(context, ItemState.key(it), SourceKind.SHOW) }
+                        kindMenu = null
+                        applyRules()
+                        Toast.makeText(context, "已设为剧集", Toast.LENGTH_SHORT).show()
+                    }) { Text("设为剧集", color = MaterialTheme.colorScheme.primary, fontSize = 16.sp) }
+                    TextButton(onClick = {
+                        targets.forEach { KindOverrides.set(context, ItemState.key(it), SourceKind.MOVIE) }
+                        kindMenu = null
+                        applyRules()
+                        Toast.makeText(context, "已设为电影", Toast.LENGTH_SHORT).show()
+                    }) { Text("设为电影", color = MaterialTheme.colorScheme.primary, fontSize = 16.sp) }
+                    TextButton(onClick = {
+                        targets.forEach { KindOverrides.set(context, ItemState.key(it), null) }
+                        kindMenu = null
+                        applyRules()
+                        Toast.makeText(context, "已恢复自动归属", Toast.LENGTH_SHORT).show()
+                    }) { Text("恢复自动归属", color = MaterialTheme.colorScheme.primary, fontSize = 16.sp) }
+                    // v0.14.7: one removal row for every item (this
+                    // replaces the pins-only 「移除手动添加」 row).
+                    // Exclusion suppresses display only — pins and
+                    // kind overrides under the folder are untouched,
+                    // and 「我的 → 已移除条目」 restores the path.
+                    // v0.15.74: single-file removal — only when the
+                    // poster resolves to exactly one file (a movie or
+                    // a loose single). Shows hide per-episode from the
+                    // detail page instead.
+                    if (targets.size == 1) {
+                        TextButton(onClick = {
+                            HiddenPaths.hideFile(context, targets.first().uri)
+                            kindMenu = null
+                            applyRules()
+                            Toast.makeText(context, "已从片库移除这一条", Toast.LENGTH_SHORT).show()
+                        }) { Text("只移除这一条", color = MaterialTheme.colorScheme.error, fontSize = 16.sp) }
+                    }
+                    if (removeFolders.isNotEmpty()) {
+                        TextButton(onClick = {
+                            removeFolders.forEach { HiddenPaths.hideFolder(context, it) }
+                            kindMenu = null
+                            applyRules()
+                            Toast.makeText(context, "已从片库移除", Toast.LENGTH_SHORT).show()
+                        }) {
+                            Text(
+                                if (removeFolders.size == 1) "从片库移除此文件夹（共 $removeCount 条）"
+                                else "从片库移除这些文件夹（共 $removeCount 条）",
+                                color = MaterialTheme.colorScheme.error, fontSize = 16.sp
+                            )
+                        }
+                    }
+                }
+            },
+            confirmButton = {},
+            dismissButton = {
+                TextButton(onClick = { kindMenu = null }) { Text("取消", color = MaterialTheme.colorScheme.onSurfaceVariant) }
+            }
+        )
+    }
+}
+
+
+/**
+ * Flat tonal button — the app's standard action button since v0.10/G:
+ * solid secondaryContainer fill, NO outline, NO shadow, stadium shape
+ * (Material3 Button default), text in onSecondaryContainer.
+ */
+@Composable
+fun TonalButton(
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    contentPadding: PaddingValues = ButtonDefaults.ContentPadding,
+    content: @Composable RowScope.() -> Unit
+) {
+    Button(
+        onClick = onClick,
+        modifier = modifier,
+        colors = ButtonDefaults.buttonColors(
+            containerColor = MaterialTheme.colorScheme.secondaryContainer,
+            contentColor = MaterialTheme.colorScheme.onSecondaryContainer
+        ),
+        contentPadding = contentPadding,
+        content = content
+    )
+}
