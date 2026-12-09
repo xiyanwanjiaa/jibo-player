@@ -44,8 +44,8 @@ android {
         applicationId = "com.haodaer.cinema"
         minSdk = 26
         targetSdk = 34
-        versionCode = 143
-        versionName = "1.0"
+        versionCode = 147
+        versionName = "1.1"
         ndk { abiFilters += "arm64-v8a" }
     }
     signingConfigs {

@@ -83,6 +83,10 @@ class MainActivity : ComponentActivity() {
         // what it was — a screenshot of this dialog pinpoints the crash site.
         val lastCrash = CrashLog.peek(this)
         GpuBoost.recoverIfNeeded(this) // v0.15.4: heal a crashed GPU takeover
+        // v0.16.3: silent update check — one quiet look at the
+        // GitHub Releases feed; any hint lives only on the About
+        // page, failures vanish without a trace (see UpdateCheck).
+        UpdateCheck.checkAtStartup(this)
         setContent {
             // v0.9 themes: the whole UI reads MaterialTheme roles; switching
             // the ColorScheme here re-skins every screen at once.
@@ -560,6 +564,13 @@ fun CinemaRoot(onThemeSelected: (Int) -> Unit) {
                                 aboutOpen = false
                                 haoOpen = false
                                 diagOpen = false
+                                // v0.16.5: tutorialOpen was missing
+                                // from this list — with the tutorial
+                                // open, tab taps set `tab` but the
+                                // content `when` still ranked the
+                                // tutorial branch first, so every
+                                // tap looked dead (field report).
+                                tutorialOpen = false
                                 browseSource = null
                                 showBrowser = false
                             },

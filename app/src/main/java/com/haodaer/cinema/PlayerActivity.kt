@@ -342,6 +342,10 @@ class PlayerActivity : ComponentActivity() {
      * built once per core count and updated in place each sample. */
     private var hudCoreCells: List<Triple<TextView, TextView, TextView>> = emptyList()
     private var perfHudOn = false
+    // v0.16.3: the standalone fps window.
+    private lateinit var fpsWindow: FpsFloatWindow
+    private var fpsHudOn = false
+    private var fpsChip: TextView? = null
     private var statsJob: Job? = null
     private var latestSnap: PerfSampler.Snap? = null
     private var renderedFrames = 0L
@@ -640,7 +644,7 @@ class PlayerActivity : ComponentActivity() {
         private val MORE_KEYS = listOf(
             "kernel", "resize", "pip", "shot", "bg", "repeat", "shuffle",
             "sleep", "mode", "episodes", "bookmark", "mute", "rotate",
-            "ab", "night", "eq", "info"
+            "ab", "night", "eq", "fps", "info"
         )
         private val MORE_ICONS = mapOf(
             "kernel" to R.drawable.ic_jibo_kernel,
@@ -659,6 +663,7 @@ class PlayerActivity : ComponentActivity() {
             "ab" to R.drawable.ic_jibo_ab,
             "night" to R.drawable.ic_jibo_moon,
             "eq" to R.drawable.ic_jibo_eq,
+            "fps" to R.drawable.ic_jibo_frames,
             "info" to R.drawable.ic_jibo_info
         )
         private val PLAY_MODE_LABELS = listOf("顺序", "列表循环", "单集循环", "随机")
@@ -1002,10 +1007,11 @@ class PlayerActivity : ComponentActivity() {
         loadingText = TextView(this)
         loadingText.setTextColor(0xEEFFFFFF.toInt())
         loadingText.textSize = 13f
-        loadingText.text = "正在打开…"
-        // v0.15.24: the loading spinner is the theme character,
-        // spinning (see themedLoadingSpinner in Themes.kt);
-        // the stock spinner remains the fallback.
+        loadingText.text = "小极加载中…"
+        // v0.15.24: the loading spinner is a spinning character
+        // face (see themedLoadingSpinner in Themes.kt) — since
+        // v0.16.3 the Q-version 小极; the stock spinner remains
+        // the fallback.
         val spinner: View = themedLoadingSpinner(this)
             ?: ProgressBar(this).apply {
                 indeterminateDrawable?.setTint(Color.WHITE)
@@ -1071,13 +1077,43 @@ class PlayerActivity : ComponentActivity() {
         panelBg.setColor(0x7A000000)
         hudPanel.background = panelBg
         hudPanel.setPadding(dp(14), dp(10), dp(14), dp(10))
-        hudPanel.addView(hudText)
-        hudPanel.addView(hudMediaText, LinearLayout.LayoutParams(
+        // v0.16.3 (user layout call): the header is a row now — the
+        // watching-video chibi (transparent asset, decoded in
+        // Themes.kt) anchors the LEFT where the three info lines
+        // used to start; the decoder / media / load lines move into
+        // the column on her right. The per-core strip and the body
+        // lines below are untouched.
+        val hudChibiView = android.widget.ImageView(this)
+        val chibiBmp = hudChibiBitmap(this)
+        if (chibiBmp != null) {
+            hudChibiView.setImageBitmap(chibiBmp)
+            val headH = dp(80)
+            val headW = (headH * chibiBmp.width / chibiBmp.height.toFloat()).toInt()
+            hudChibiView.layoutParams = LinearLayout.LayoutParams(headW, headH).apply {
+                marginEnd = dp(10)
+            }
+        } else {
+            hudChibiView.visibility = View.GONE
+        }
+        hudChibiView.isClickable = false
+        hudChibiView.isFocusable = false
+        val hudHeadCol = LinearLayout(this)
+        hudHeadCol.orientation = LinearLayout.VERTICAL
+        hudHeadCol.addView(hudText)
+        hudHeadCol.addView(hudMediaText, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
         ).apply { topMargin = dp(2) })
-        hudPanel.addView(hudTitleRow, LinearLayout.LayoutParams(
+        hudHeadCol.addView(hudTitleRow, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
         ).apply { topMargin = dp(6) })
+        val hudHeadRow = LinearLayout(this)
+        hudHeadRow.orientation = LinearLayout.HORIZONTAL
+        hudHeadRow.gravity = Gravity.TOP
+        hudHeadRow.addView(hudChibiView)
+        hudHeadRow.addView(hudHeadCol, LinearLayout.LayoutParams(
+            0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f
+        ))
+        hudPanel.addView(hudHeadRow)
         hudPanel.addView(hudCoreRow, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
         ).apply { topMargin = dp(6) })
@@ -1109,6 +1145,17 @@ class PlayerActivity : ComponentActivity() {
         hudBox.translationY = hudPos?.second ?: dp(110).toFloat()
         installHudDrag()
         updateHudVisibility()
+
+        // v0.16.3: the standalone frame-rate window. Its Exo figure
+        // is fpsValue — the live per-frame metadata counter (the
+        // analytics offset counter as backup), i.e. frames actually
+        // presented, never the track's nominal rate.
+        fpsWindow = FpsFloatWindow(
+            this, root,
+            { fpsValue?.toFloat() },
+            { ::player.isInitialized && player.isPlaying }
+        )
+        fpsHudOn = fpsWindow.on
 
         // v0.14 postplay card: bottom-right, above the controller's
         // seek zone and clear of the bottom-centre subtitle area; small
@@ -1368,7 +1415,7 @@ class PlayerActivity : ComponentActivity() {
         openStartMs = SystemClock.elapsedRealtime()
         DiagLog.log("播放", "打开《${item.title}》内核=Exo 解码档=${DECODER_LABELS[decoderMode]} 队列=${playlist.size}条 第${epIndex + 1}条")
         hi10pSoft = false // v0.13.2: each load re-judges its own format
-        showLoading("正在打开…")
+        showLoading("小极加载中…")
         // v0.13.2: the deadline covers the queue build below too,
         // and the player is in IDLE (watchdog-blind) until it lands.
         // v0.14.1: the build itself no longer probes the whole queue
@@ -1835,7 +1882,7 @@ class PlayerActivity : ComponentActivity() {
                             bufferingSince = SystemClock.elapsedRealtime()
                             posAtBufferingStart = p.currentPosition
                         }
-                        showLoading("加载中…")
+                        showLoading("小极加载中…")
                     }
                     Player.STATE_READY -> {
                         bufferingSince = 0L
@@ -1966,7 +2013,7 @@ class PlayerActivity : ComponentActivity() {
                 watchdogFired = false
                 firstFrameRendered = false
                 resetExoSmartWindows()
-                showLoading("正在打开…")
+                showLoading("小极加载中…")
                 maybeSkipIntro()
                 if (bgPlayOn && bgServiceStarted) {
                     // Keep the keep-alive notification's title current.
@@ -2147,7 +2194,7 @@ class PlayerActivity : ComponentActivity() {
         player.prepare()
         player.playWhenReady = play
         firstFrameRendered = false
-        showLoading("正在打开…")
+        showLoading("小极加载中…")
         // v0.13.2: a rebuild re-enters the open phase but must NOT
         // restart the 25 s open deadline — the clock runs from the
         // original loadCurrent, so a silent auto-degrade chain cannot
@@ -2293,7 +2340,7 @@ class PlayerActivity : ComponentActivity() {
                     if (!::player.isInitialized) break
                     if (player.playbackState == Player.STATE_BUFFERING) {
                         val pct = player.bufferedPercentage
-                        loadingText.text = if (pct in 1..99) "加载中 $pct%" else "加载中…"
+                        loadingText.text = if (pct in 1..99) "小极加载中 $pct%" else "小极加载中…"
                     }
                 }
             }
@@ -2577,6 +2624,12 @@ class PlayerActivity : ComponentActivity() {
             perfChip = iconChip(R.drawable.ic_jibo_perf, "性能") { togglePerfHud() }
             perfChip!!
         },
+        // v0.16.3: the standalone frame-rate window — panel-only
+        // like 内核 (the 「更多」 grid drives it via onMoreChipAction).
+        ChipDef("fps", "帧率") {
+            fpsChip = chip("帧率") { toggleFpsWindow() }
+            fpsChip!!
+        },
         ChipDef("power", "耗电") {
             powerChip = iconChip(R.drawable.ic_jibo_power, "耗电") { togglePowerRecording() }
             powerChip!!
@@ -2789,7 +2842,7 @@ class PlayerActivity : ComponentActivity() {
         if (!::chipRow.isInitialized) return
         chipRow.removeAllViews()
         muteChip = null; rotateChip = null; sleepChip = null; abChip = null
-        nightChip = null; bgChip = null; perfChip = null; powerChip = null
+        nightChip = null; bgChip = null; perfChip = null; fpsChip = null; powerChip = null
         repeatChip = null; shuffleChip = null
         // v0.15.23: the fixed layout (see MAIN_ROW_KEYS) — the
         // five main-row defs build in order, a spacer, then the
@@ -2857,6 +2910,7 @@ class PlayerActivity : ComponentActivity() {
         "night" -> nightLabel().removePrefix("夜间 ")
         "eq" -> if (Prefs.fxMaster(this)) "开" else "关"
         "perf" -> if (perfHudOn) "开" else "关"
+        "fps" -> if (fpsHudOn) "开" else "关"
         "power" -> if (powerRecording) "记录中" else "关"
         "bg" -> if (bgPlayOn) "开" else "关"
         "hr" -> if (Prefs.frameRateMatch(this)) "开" else "关"
@@ -2872,6 +2926,7 @@ class PlayerActivity : ComponentActivity() {
         "ab" -> abA >= 0
         "night" -> nightLevel > 0
         "perf" -> perfHudOn
+        "fps" -> fpsHudOn
         "power" -> powerRecording
         "bg" -> bgPlayOn
         "eq" -> Prefs.fxMaster(this)
@@ -3085,6 +3140,10 @@ class PlayerActivity : ComponentActivity() {
             togglePerfHud()
             false
         }
+        "fps" -> {
+            toggleFpsWindow()
+            false
+        }
         "power" -> {
             togglePowerRecording()
             false
@@ -3186,6 +3245,7 @@ class PlayerActivity : ComponentActivity() {
         setChipActive(nightChip, nightLevel > 0)
         setChipActive(bgChip, bgPlayOn)
         setChipActive(perfChip, perfHudOn)
+        setChipActive(fpsChip, fpsHudOn)
         setChipActive(powerChip, powerRecording)
         setChipActive(hrChip, Prefs.frameRateMatch(this))
         syncModeChips()
@@ -4938,6 +4998,7 @@ class PlayerActivity : ComponentActivity() {
             hudBox.translationX = hudBox.translationX.coerceIn(-dp(14).toFloat(), maxX)
             hudBox.translationY = hudBox.translationY.coerceIn(-dp(14).toFloat(), maxY)
         }
+        if (::fpsWindow.isInitialized) fpsWindow.applyVisibility()
         // v0.14.3: the perf surface is the whole panel now.
         hudPanel.visibility = if (perfHudOn) View.VISIBLE else View.GONE
         netText.visibility =
@@ -4956,6 +5017,18 @@ class PlayerActivity : ComponentActivity() {
         updateHudVisibility()
         refreshChipStates()
         toast(if (perfHudOn) "性能显示已开" else "性能显示已关")
+    }
+
+    /** v0.16.3: the standalone frame-rate window's toggle (「更多」
+     * grid). No root probe here — the fps figure is the renderer's
+     * own frame counter, no system nodes involved. */
+    private fun toggleFpsWindow() {
+        if (!::fpsWindow.isInitialized) return
+        fpsWindow.toggle()
+        fpsHudOn = fpsWindow.on
+        if (fpsHudOn) fpsWindow.tick()
+        refreshChipStates()
+        toast(if (fpsHudOn) "帧率显示已开" else "帧率显示已关")
     }
 
     private fun updateFps() {
@@ -5503,13 +5576,14 @@ class PlayerActivity : ComponentActivity() {
                 }
                 if (tick % 5 == 0) checkLowBattery()
                 if (powerRecording) updatePowerChipLabel()
-                if (perfHudOn || infoOpen || (exoSmartOn && exoSmartAccounted)) {
+                if (perfHudOn || infoOpen || fpsHudOn || (exoSmartOn && exoSmartAccounted)) {
                     val snap = withContext(Dispatchers.IO) { perf.sample() }
                     latestSnap = snap
                     pushNetRate(snap.netBytesPerSec)
                     exoSmartAdjust(snap)
                     updateFps()
                     if (perfHudOn) updateHudText(snap)
+                    if (fpsHudOn && ::fpsWindow.isInitialized) fpsWindow.tick()
                     if (infoOpen) refreshInfoText()
                 } else if (!perfHudOn && Prefs.showNetSpeed(this@PlayerActivity)) {
                     val rate = withContext(Dispatchers.IO) { perf.sampleNetRate() }

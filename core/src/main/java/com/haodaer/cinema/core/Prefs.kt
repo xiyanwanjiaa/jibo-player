@@ -388,6 +388,56 @@ object Prefs {
             .putFloat("hud_pos_x", x).putFloat("hud_pos_y", y).apply()
     }
 
+    /** v0.16.3: the standalone frame-rate window — shows the REAL
+     * measured output frame rate of the running kernel (never the
+     * stream's nominal rate). One switch + one dragged position,
+     * shared by all three player pages like the HUD's. */
+    fun fpsHudOn(context: Context): Boolean =
+        SecurePrefs.get(context).getBoolean("fps_hud_on", false)
+
+    fun setFpsHudOn(context: Context, on: Boolean) {
+        SecurePrefs.get(context).edit()
+            .putBoolean("fps_hud_on", on).apply()
+    }
+
+    fun fpsHudPos(context: Context): Pair<Float, Float>? {
+        val p = SecurePrefs.get(context)
+        if (!p.contains("fps_hud_pos_x")) return null
+        return p.getFloat("fps_hud_pos_x", 0f) to p.getFloat("fps_hud_pos_y", 0f)
+    }
+
+    fun setFpsHudPos(context: Context, x: Float, y: Float) {
+        SecurePrefs.get(context).edit()
+            .putFloat("fps_hud_pos_x", x).putFloat("fps_hud_pos_y", y).apply()
+    }
+
+    /** v0.16.3: the silent update check's memory — the newest
+     * release tag/title the last successful check saw, and the one
+     * tag the user chose to ignore (that exact version never
+     * prompts again; a NEWER one does). Written only by a
+     * successful check; a failed check leaves both untouched, so
+     * a network hiccup can never fabricate or erase an update. */
+    fun updateLatest(context: Context): Pair<String, String>? {
+        val p = SecurePrefs.get(context)
+        val tag = p.getString("update_latest_tag", null) ?: return null
+        return tag to (p.getString("update_latest_title", null) ?: tag)
+    }
+
+    fun setUpdateLatest(context: Context, tag: String, title: String) {
+        SecurePrefs.get(context).edit()
+            .putString("update_latest_tag", tag)
+            .putString("update_latest_title", title)
+            .apply()
+    }
+
+    fun ignoredUpdateTag(context: Context): String? =
+        SecurePrefs.get(context).getString("update_ignored_tag", null)
+
+    fun setIgnoredUpdateTag(context: Context, tag: String) {
+        SecurePrefs.get(context).edit()
+            .putString("update_ignored_tag", tag).apply()
+    }
+
     /** v0.14: root-assisted performance reads (the user's phone is
      * rooted). Default ON; the su prompt itself only ever appears on
      * first HUD/info use — never at launch. */

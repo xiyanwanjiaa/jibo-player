@@ -185,44 +185,102 @@ object CinemaThemes {
 }
 
 // ---------------------------------------------------------------------
-// Themed loading spinner for the View-based player pages — the
-// current theme's avatar, circle-cropped and slowly rotating in the
-// middle of the 「正在打开…」 overlay. Shared by all three player
-// activities so the loading face is identical across kernels.
+// v0.15.24: themed loading spinner for the View-based player pages —
+// a character face, circle-cropped and slowly rotating in the middle
+// of the loading overlay. Shared by all three player activities so
+// the loading face is identical across kernels.
+// v0.16.3 (user call): the spinning face is now the Q-version 小极；
+// v0.16.4: she recolours with the theme (see loadingChibiBitmap).
 // ---------------------------------------------------------------------
+
+/** Centre-square circle crop shared by the avatar helpers. */
+private fun circleCropBitmap(raw: android.graphics.Bitmap): android.graphics.Bitmap {
+    val size = minOf(raw.width, raw.height)
+    val out = android.graphics.Bitmap.createBitmap(
+        size, size, android.graphics.Bitmap.Config.ARGB_8888
+    )
+    val canvas = android.graphics.Canvas(out)
+    val paint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG)
+    val sx = ((raw.width - size) / 2).toFloat()
+    val sy = ((raw.height - size) / 2).toFloat()
+    val matrix = android.graphics.Matrix()
+    matrix.setTranslate(-sx, -sy)
+    paint.shader = android.graphics.BitmapShader(
+        raw,
+        android.graphics.Shader.TileMode.CLAMP,
+        android.graphics.Shader.TileMode.CLAMP
+    )
+    paint.shader.setLocalMatrix(matrix)
+    canvas.drawCircle(size / 2f, size / 2f, size / 2f, paint)
+    return out
+}
+
+private fun decodeAssetBitmap(
+    context: android.content.Context, asset: String
+): android.graphics.Bitmap? = try {
+    context.assets.open(asset).use {
+        android.graphics.BitmapFactory.decodeStream(it)
+    }
+} catch (_: Exception) {
+    null
+}
 
 /** The current theme's avatar as a circle-cropped bitmap; null
  * when the asset can't be decoded (callers fall back silently). */
 fun themedAvatarBitmap(context: android.content.Context): android.graphics.Bitmap? {
     val asset = CinemaThemes.avatarAsset(Prefs.themeId(context)) ?: return null
+    val raw = decodeAssetBitmap(context, asset) ?: return null
     return try {
-        val raw = context.assets.open(asset).use {
-            android.graphics.BitmapFactory.decodeStream(it)
-        } ?: return null
-        val size = minOf(raw.width, raw.height)
-        val out = android.graphics.Bitmap.createBitmap(
-            size, size, android.graphics.Bitmap.Config.ARGB_8888
-        )
-        val canvas = android.graphics.Canvas(out)
-        val paint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG)
-        paint.shader = android.graphics.BitmapShader(
-            raw,
-            android.graphics.Shader.TileMode.CLAMP,
-            android.graphics.Shader.TileMode.CLAMP
-        )
-        canvas.drawCircle(size / 2f, size / 2f, size / 2f, paint)
-        out
+        circleCropBitmap(raw)
     } catch (_: Exception) {
         null
     }
 }
 
-/** A 64dp spinning avatar for a loading overlay; null when the
- * avatar can't be decoded — callers substitute the stock
+/** The Q-version 小极 loading face (from the in-house chibi set),
+ * circle-cropped like the avatars. v0.16.3 shipped one shared face;
+ * v0.16.4 (user call): she recolours with the theme — one variant
+ * per theme slot, the 原色 slot keeping the original asset. A
+ * variant that fails to decode falls back to the original face. */
+fun loadingChibiBitmap(context: android.content.Context): android.graphics.Bitmap? {
+    val asset = when (Prefs.themeId(context)) {
+        1 -> "loading_chibi_tianlan.webp"   // 小极·天蓝
+        2 -> "loading_chibi_jinhuang.webp"  // 小极·金黄
+        3 -> "loading_chibi_zhenghong.webp" // 小极·正红
+        4 -> "loading_chibi_fenhong.webp"   // 小极·粉红
+        5 -> "loading_chibi_yinbai.webp"    // 小极·银白
+        6 -> "loading_chibi_chunhei.webp"   // 小极·纯黑
+        else -> "loading_chibi.webp"        // 小极·原色
+    }
+    val raw = decodeAssetBitmap(context, asset)
+        ?: decodeAssetBitmap(context, "loading_chibi.webp")
+        ?: return null
+    return try {
+        circleCropBitmap(raw)
+    } catch (_: Exception) {
+        null
+    }
+}
+
+/** v0.16.3: the watching-video chibi for the performance HUD header
+ * (assets/hud_chibi.webp — transparent background, NOT cropped; she
+ * sits inside the panel itself). Decoded once and cached: the HUD
+ * is rebuilt per player page but the bitmap never changes. */
+private var hudChibiCache: android.graphics.Bitmap? = null
+
+fun hudChibiBitmap(context: android.content.Context): android.graphics.Bitmap? {
+    hudChibiCache?.let { return it }
+    val bmp = decodeAssetBitmap(context, "hud_chibi.webp") ?: return null
+    hudChibiCache = bmp
+    return bmp
+}
+
+/** A 64dp spinning face for a loading overlay; null when the
+ * face can't be decoded — callers substitute the stock
  * ProgressBar. The rotation runs for the view's lifetime; the
  * overlay's GONE state stops it rendering. */
 fun themedLoadingSpinner(context: android.content.Context): android.widget.ImageView? {
-    val bmp = themedAvatarBitmap(context) ?: return null
+    val bmp = loadingChibiBitmap(context) ?: return null
     val iv = android.widget.ImageView(context)
     iv.setImageBitmap(bmp)
     val size = (64 * context.resources.displayMetrics.density).toInt()

@@ -306,6 +306,12 @@ class MpvPlayerActivity : ComponentActivity() {
     private lateinit var netText: TextView
     private var hudCoreCells: List<Triple<TextView, TextView, TextView>> = emptyList()
     private var perfHudOn = false
+    // v0.16.3: the standalone fps window.
+    private lateinit var fpsWindow: FpsFloatWindow
+    private var fpsHudOn = false
+    /** v0.16.5: 画面比例档（0 适应 / 1 拉伸 / 2 裁剪），与 Exo 页
+     * PlayerView.resizeMode 同生命周期 — 本页内有效、不落盘。 */
+    private var resizeMode = 0
     private var latestSnap: PerfSampler.Snap? = null
     private val netRateWindow = ArrayDeque<Long>()
     private var netRateSmooth: Long? = null
@@ -667,13 +673,13 @@ class MpvPlayerActivity : ComponentActivity() {
         loadingBox = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
-            // v0.15.24: the loading spinner is the theme
-            // character, spinning (see themedLoadingSpinner);
+            // v0.15.24: the loading spinner is the Q-version
+            // 小极, spinning (see themedLoadingSpinner);
             // the stock spinner is the decode-failure fallback.
             addView(themedLoadingSpinner(this@MpvPlayerActivity)
                 ?: ProgressBar(this@MpvPlayerActivity))
             val tv = TextView(this@MpvPlayerActivity)
-            tv.text = "正在打开…"
+            tv.text = "小极加载中…"
             tv.setTextColor(0xFFB9C2CC.toInt())
             tv.textSize = 13f
             tv.gravity = Gravity.CENTER
@@ -692,6 +698,16 @@ class MpvPlayerActivity : ComponentActivity() {
         // Exo page via Prefs.hudPos. Built below the control layer;
         // the panel itself consumes drag touches (installHudDrag).
         buildHud()
+
+        // v0.16.3: the standalone frame-rate window. Its MPV figure
+        // is the engine's estimated-vf-fps — mpv's own measured
+        // output rate of the video chain, never container-fps.
+        fpsWindow = FpsFloatWindow(
+            this, root,
+            { player?.videoOutputFramesPerSecond?.takeIf { it > 0f } },
+            { player?.isPlaying == true }
+        )
+        fpsHudOn = fpsWindow.on
 
         controls = LinearLayout(this)
         controls.orientation = LinearLayout.VERTICAL
@@ -2546,6 +2562,8 @@ class MpvPlayerActivity : ComponentActivity() {
     private fun showMorePanel() {
         val rows = listOf<Triple<Int, () -> String, (View) -> Unit>>(
             Triple(R.drawable.ic_jibo_kernel, { "内核 · MPV" }, { showKernelPicker() }),
+            Triple(R.drawable.ic_jibo_ratio, { "比例 · ${resizeLabel()}" }, { cycleResizeMode() }),
+            Triple(R.drawable.ic_jibo_frames, { if (fpsHudOn) "帧率 · 开" else "帧率 · 关" }, { toggleFpsWindow() }),
             Triple(R.drawable.ic_jibo_mode, { modeChipRef?.text?.toString() ?: modeLabel() }, { cyclePlayMode() }),
             Triple(R.drawable.ic_jibo_ab, { abChipRef?.text?.toString() ?: "A-B" }, { cycleAbRepeat() }),
             Triple(R.drawable.ic_jibo_list, { "章节" }, { showChaptersPanel() }),
@@ -2959,13 +2977,41 @@ class MpvPlayerActivity : ComponentActivity() {
         panelBg.setColor(0x7A000000)
         hudPanel.background = panelBg
         hudPanel.setPadding(dp(14), dp(10), dp(14), dp(10))
-        hudPanel.addView(hudText)
-        hudPanel.addView(hudMediaText, LinearLayout.LayoutParams(
+        // v0.16.3 (user layout call): header row — the watching-video
+        // chibi (transparent asset) anchors the LEFT; the decoder /
+        // media / load lines move into the column on her right. The
+        // per-core strip and body lines below are untouched.
+        val hudChibiView = android.widget.ImageView(this)
+        val chibiBmp = hudChibiBitmap(this)
+        if (chibiBmp != null) {
+            hudChibiView.setImageBitmap(chibiBmp)
+            val headH = dp(80)
+            val headW = (headH * chibiBmp.width / chibiBmp.height.toFloat()).toInt()
+            hudChibiView.layoutParams = LinearLayout.LayoutParams(headW, headH).apply {
+                marginEnd = dp(10)
+            }
+        } else {
+            hudChibiView.visibility = View.GONE
+        }
+        hudChibiView.isClickable = false
+        hudChibiView.isFocusable = false
+        val hudHeadCol = LinearLayout(this)
+        hudHeadCol.orientation = LinearLayout.VERTICAL
+        hudHeadCol.addView(hudText)
+        hudHeadCol.addView(hudMediaText, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
         ).apply { topMargin = dp(2) })
-        hudPanel.addView(hudTitleRow, LinearLayout.LayoutParams(
+        hudHeadCol.addView(hudTitleRow, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
         ).apply { topMargin = dp(6) })
+        val hudHeadRow = LinearLayout(this)
+        hudHeadRow.orientation = LinearLayout.HORIZONTAL
+        hudHeadRow.gravity = Gravity.TOP
+        hudHeadRow.addView(hudChibiView)
+        hudHeadRow.addView(hudHeadCol, LinearLayout.LayoutParams(
+            0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f
+        ))
+        hudPanel.addView(hudHeadRow)
         hudPanel.addView(hudCoreRow, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
         ).apply { topMargin = dp(6) })
@@ -3042,6 +3088,7 @@ class MpvPlayerActivity : ComponentActivity() {
             hudBox.translationX = hudBox.translationX.coerceIn(-dp(14).toFloat(), maxX)
             hudBox.translationY = hudBox.translationY.coerceIn(-dp(14).toFloat(), maxY)
         }
+        if (::fpsWindow.isInitialized) fpsWindow.applyVisibility()
         hudPanel.visibility = if (perfHudOn) View.VISIBLE else View.GONE
         netText.visibility =
             if (!perfHudOn && Prefs.showNetSpeed(this)) View.VISIBLE else View.GONE
@@ -3058,6 +3105,31 @@ class MpvPlayerActivity : ComponentActivity() {
         updateHudVisibility()
         refreshChipStates()
         toast(if (perfHudOn) "性能显示已开" else "性能显示已关")
+    }
+
+    /** v0.16.3: the standalone frame-rate window's toggle (「更多」
+     * grid). The figure is mpv's own estimated-vf-fps — no root
+     * probe, no system nodes. */
+    private fun toggleFpsWindow() {
+        if (!::fpsWindow.isInitialized) return
+        fpsWindow.toggle()
+        fpsHudOn = fpsWindow.on
+        if (fpsHudOn) fpsWindow.tick()
+        toast(if (fpsHudOn) "帧率显示已开" else "帧率显示已关")
+    }
+
+    /** v0.16.5: 「比例」三档循环（适应 → 拉伸 → 裁剪），与 Exo 页
+     * 同名同序；经 MpvEngine 落到 keepaspect/panscan，即时生效。 */
+    private fun resizeLabel(): String = when (resizeMode) {
+        1 -> "拉伸"
+        2 -> "裁剪"
+        else -> "适应"
+    }
+
+    private fun cycleResizeMode() {
+        resizeMode = (resizeMode + 1) % 3
+        player?.setVideoScaleMode(resizeMode)
+        fitSurface()
     }
 
     /** A track's ff-format display string (codec / bit rate / frame
@@ -3574,6 +3646,7 @@ class MpvPlayerActivity : ComponentActivity() {
                     netText.text = if (isNetworkItem()) "⬇ ${formatRate(netRateSmooth)}" else "本地播放"
                 }
             }
+            if (fpsHudOn && ::fpsWindow.isInitialized) fpsWindow.tick()
             handler.postDelayed(this, 1_000)
         }
     }
@@ -3657,6 +3730,9 @@ class MpvPlayerActivity : ComponentActivity() {
             durText.text = fmtTime(dur)
         }
         fitSurface()
+        // v0.16.5: 引擎每条新建，比例档要重灌（适应档即 mpv 默认，
+        // 不必多此一举）。
+        if (resizeMode != 0) mp.setVideoScaleMode(resizeMode)
         skipOutroHandled = false
         // v0.15.82: flush the previous file's learning
         // segment before its key state is wiped below.
@@ -3862,6 +3938,21 @@ class MpvPlayerActivity : ComponentActivity() {
         val vw = p.videoWidth
         val vh = p.videoHeight
         if (vw <= 0 || vh <= 0) return
+        // v0.16.5: 拉伸/裁剪两档把 surface 铺满整屏，缩放交给
+        // mpv 自己的 keepaspect/panscan（setVideoScaleMode）；
+        // 适应档维持原来的等比贴合盒。
+        if (resizeMode != 0) {
+            val lp = surfaceView.layoutParams as FrameLayout.LayoutParams
+            if (lp.width != FrameLayout.LayoutParams.MATCH_PARENT ||
+                lp.height != FrameLayout.LayoutParams.MATCH_PARENT
+            ) {
+                lp.width = FrameLayout.LayoutParams.MATCH_PARENT
+                lp.height = FrameLayout.LayoutParams.MATCH_PARENT
+                lp.gravity = Gravity.CENTER
+                surfaceView.layoutParams = lp
+            }
+            return
+        }
         val dm = resources.displayMetrics
         val sw = dm.widthPixels
         val sh = dm.heightPixels

@@ -16,7 +16,10 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -100,6 +103,90 @@ fun AboutScreen(onBack: () -> Unit) {
             color = MaterialTheme.colorScheme.onSurface,
             fontSize = 16.sp, fontWeight = FontWeight.SemiBold
         )
+        Spacer(Modifier.height(28.dp))
+        // 项目地址 — the repo. v0.16.3 shipped it as tap-to-copy;
+        // v0.16.4 (user call): a real link — bright text, tap opens
+        // the repo in the browser. (On the 纯黑 theme the primary
+        // IS a mid grey, so the brighter secondary carries it.)
+        // Below it, the one-line update hint fed by the silent
+        // startup check: this page is its ONLY surface.
+        Text(
+            "项目地址", color = MaterialTheme.colorScheme.onSurface,
+            fontSize = 16.sp, fontWeight = FontWeight.Bold
+        )
+        Spacer(Modifier.height(8.dp))
+        Text(
+            "极播已开源，源码与新版都在 GitHub 仓库里发布。",
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            fontSize = 13.5.sp, lineHeight = 21.sp
+        )
+        Spacer(Modifier.height(4.dp))
+        Text(
+            "github.com/xiyanwanjiaa/jibo-player",
+            color = MaterialTheme.colorScheme.secondary, fontSize = 13.5.sp,
+            fontWeight = FontWeight.SemiBold,
+            textDecoration = androidx.compose.ui.text.style.TextDecoration.Underline,
+            modifier = Modifier.clickable {
+                try {
+                    context.startActivity(
+                        android.content.Intent(
+                            android.content.Intent.ACTION_VIEW,
+                            android.net.Uri.parse(
+                                "https://github.com/xiyanwanjiaa/jibo-player"
+                            )
+                        )
+                    )
+                } catch (_: Exception) {
+                }
+            }.padding(vertical = 4.dp)
+        )
+        // The update hint: shown only when the last successful
+        // silent check found a release strictly newer than the
+        // running build AND the user hasn't ignored that version.
+        // Tapping opens the release page in the browser; 忽略
+        // silences exactly that version (a newer one re-arms it).
+        var ignoredTag by remember {
+            mutableStateOf(com.haodaer.cinema.core.Prefs.ignoredUpdateTag(context))
+        }
+        val latestFound = remember { com.haodaer.cinema.core.Prefs.updateLatest(context) }
+        val currentVersion = remember {
+            try {
+                context.packageManager.getPackageInfo(context.packageName, 0).versionName
+            } catch (_: Exception) {
+                null
+            }
+        }
+        val updateTag = latestFound?.first
+        val updateTitle = latestFound?.second ?: updateTag
+        if (updateTag != null && updateTag != ignoredTag && currentVersion != null &&
+            UpdateCheck.isNewer(updateTag, currentVersion)
+        ) {
+            Spacer(Modifier.height(10.dp))
+            Text(
+                "发现新版：$updateTitle（点此去下载）",
+                color = MaterialTheme.colorScheme.primary,
+                fontSize = 14.5.sp, fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.clickable {
+                    try {
+                        context.startActivity(
+                            android.content.Intent(
+                                android.content.Intent.ACTION_VIEW,
+                                android.net.Uri.parse(UpdateCheck.releaseUrl(updateTag))
+                            )
+                        )
+                    } catch (_: Exception) {
+                    }
+                }.padding(vertical = 4.dp)
+            )
+            Text(
+                "忽略这个版本",
+                color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 13.sp,
+                modifier = Modifier.clickable {
+                    com.haodaer.cinema.core.Prefs.setIgnoredUpdateTag(context, updateTag)
+                    ignoredTag = updateTag
+                }.padding(vertical = 4.dp)
+            )
+        }
         Spacer(Modifier.height(28.dp))
         // v0.14.4: 产品理念 — plain words, no ad-speak. The credit
         // above keeps its prominent spot; this section sits between
@@ -201,6 +288,7 @@ fun AboutScreen(onBack: () -> Unit) {
         )
         Spacer(Modifier.height(6.dp))
         listOf(
+            "1.1" to "小极进播放页了：打开影片时居中转圈的换成 Q 版小极（底下那行字是「小极加载中」），她身上的颜色跟你当前主题走——选了天蓝主题，转圈的就是天蓝那版，七套主题各有一版；性能悬浮窗左上角也坐进了看视频的 Q 版小极，解码、分辨率、整机负载三行挪到她右边，其余数据行没动。「更多」里新增「帧率」开关：单独一个小窗，可拖动、位置会记住，显示的是实测的实际播放帧率——三个内核各读各的真实统计，读不到就老实显示「不可读」，绝不拿片源帧率充数。MPV、IJK 两页补上画面缩放：「更多」里点「比例」，适应、拉伸、裁剪三档循环，跟 Exo 页同名同序、点了立刻生效，至此三个内核的画面比例齐了。关于页的项目地址改成亮字，点一下直接跳浏览器打开仓库；启动时还会静默查一眼有没有新版——真有才在关于页提一句，点提示跳浏览器下载，不强制、不自动下载，查不到就当无事发生、绝不误报；某个版本不想再被提醒，点「忽略这个版本」就不再提它，下一个新版才会重新出声。使用教程同步到了最新功能，另外修了教程页开着时点底部页签不跳页的毛病",
             "1.0" to "开源首发版：源代码以 GPLv3 公开。七套主题换成看板娘小极的七色配色——小极·原色（青绿）/ 天蓝 / 金黄 / 正红 / 粉红 / 银白 / 纯黑，每套连小极的风衣、鞋子、发尾渐变与背景基调一起换；旧版本存下的主题选择会自动映射到相同色系的新主题。关于页许可证标注按实际构建更正：自编 FFmpeg 与 libmpv 为 GPL 构建，标注由 LGPL 改为 GPL",
             "0.16.2" to "安全收尾一版：媒体源密码和自填的各类 Key 改为加密存储（系统密钥库托管，旧设置自动迁移、明文副本清除）；导出的备份不再包含密码和 Key（恢复后媒体源需重新填一次密码）；关闭系统自动备份，海报缓存改为临时文件写完再原子换名，堵住并发抓海报时偶发的图片撕裂",
             "0.16.1" to "在线字幕加三个备选源：播放页搜字幕时先选源——ASSRT 仍是主源；OpenSubtitles（官方接口、英文字幕强，需在「我的」自填免费 Key）、SubHD（中文字幕）、字幕库（实验：站点有验证墙，时好时坏，过不去会提示换源）。SubHD 与字幕库免填 Key",
@@ -210,7 +298,6 @@ fun AboutScreen(onBack: () -> Unit) {
             "0.15.97" to "原生桥接层重编：MPV 桥接的全部入口补齐空句柄守卫、用现行工具链重新编译（此前只有 Kotlin 层有锁门，原生层靠约定）——连切闪退案的最后一道纵深防御落地；功能与界面不变",
             "0.15.96" to "详情页资料链补上负缓存：豆瓣与 TMDB 都搜不到的片名，不再每次打开详情都把两条梯子重爬一遍——按剧记住 6 小时，同剧其他集直接跳过（手动刷新可立即重试）；更新记录瘦身：只保留最近 10 个版本，旧记录滚出（此前三十多条乱序堆积，一并清掉）",
             "0.15.95" to "热修 .94 的排版事故：折叠展开后内容互相重叠（动画容器内的多段内容没包纵向布局，全部叠在同一位置）——极帧组、解码器、播放内核三处已补包修复；另按拍板把极帧组内的卡片改为白底黑字，与全页深色拉开反差（折叠标题行保留品牌橙）；其余与 .94 一致",
-            "0.15.94" to "质感一版：极帧画质引擎整组换上品牌橙色卡（与 App 图标同色，标题行带闪电标），七套主题下都认得出；各折叠展开/收起加 220ms 伸缩动画，底部标签页切换加淡入。动画只在交互瞬间运行，播放页与海报滚动不加任何动画，性能口径不变；使用教程页加压深罩，亮壁纸下正文不再发虚",
         ).forEach { (ver, note) ->
             Column(Modifier.fillMaxWidth().padding(vertical = 5.dp)) {
                 Text(ver, color = MaterialTheme.colorScheme.onSurface, fontSize = 14.sp)

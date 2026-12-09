@@ -294,6 +294,12 @@ class IjkPlayerActivity : ComponentActivity() {
     private lateinit var netText: TextView
     private var hudCoreCells: List<Triple<TextView, TextView, TextView>> = emptyList()
     private var perfHudOn = false
+    // v0.16.3: the standalone fps window.
+    private lateinit var fpsWindow: FpsFloatWindow
+    private var fpsHudOn = false
+    /** v0.16.5: 画面比例档（0 适应 / 1 拉伸 / 2 裁剪），与 Exo 页
+     * PlayerView.resizeMode 同生命周期 — 本页内有效、不落盘。 */
+    private var resizeMode = 0
     private var latestSnap: PerfSampler.Snap? = null
     private val netRateWindow = ArrayDeque<Long>()
     private var netRateSmooth: Long? = null
@@ -648,13 +654,13 @@ class IjkPlayerActivity : ComponentActivity() {
         loadingBox = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
-            // v0.15.24: the loading spinner is the theme
-            // character, spinning (see themedLoadingSpinner);
+            // v0.15.24: the loading spinner is the Q-version
+            // 小极, spinning (see themedLoadingSpinner);
             // the stock spinner is the decode-failure fallback.
             addView(themedLoadingSpinner(this@IjkPlayerActivity)
                 ?: ProgressBar(this@IjkPlayerActivity))
             val tv = TextView(this@IjkPlayerActivity)
-            tv.text = "正在打开…"
+            tv.text = "小极加载中…"
             tv.setTextColor(0xFFB9C2CC.toInt())
             tv.textSize = 13f
             tv.gravity = Gravity.CENTER
@@ -673,6 +679,24 @@ class IjkPlayerActivity : ComponentActivity() {
         // Exo page via Prefs.hudPos. Built below the control layer;
         // the panel itself consumes drag touches (installHudDrag).
         buildHud()
+
+        // v0.16.3: the standalone frame-rate window. Its IJK figure
+        // is the native pipeline's video-output frames per second
+        // (IjkMediaPlayer.getVideoOutputFramesPerSecond) — frames
+        // the output stage actually presented, never the stream's
+        // nominal rate; a 0 / unreadable value shows 「不可读」.
+        fpsWindow = FpsFloatWindow(
+            this, root,
+            {
+                try {
+                    player?.videoOutputFramesPerSecond?.takeIf { it > 0f }
+                } catch (_: Exception) {
+                    null
+                }
+            },
+            { player?.isPlaying == true }
+        )
+        fpsHudOn = fpsWindow.on
 
         controls = LinearLayout(this)
         controls.orientation = LinearLayout.VERTICAL
@@ -973,13 +997,41 @@ class IjkPlayerActivity : ComponentActivity() {
         panelBg.setColor(0x7A000000)
         hudPanel.background = panelBg
         hudPanel.setPadding(dp(14), dp(10), dp(14), dp(10))
-        hudPanel.addView(hudText)
-        hudPanel.addView(hudMediaText, LinearLayout.LayoutParams(
+        // v0.16.3 (user layout call): header row — the watching-video
+        // chibi (transparent asset) anchors the LEFT; the decoder /
+        // media / load lines move into the column on her right. The
+        // per-core strip and body lines below are untouched.
+        val hudChibiView = android.widget.ImageView(this)
+        val chibiBmp = hudChibiBitmap(this)
+        if (chibiBmp != null) {
+            hudChibiView.setImageBitmap(chibiBmp)
+            val headH = dp(80)
+            val headW = (headH * chibiBmp.width / chibiBmp.height.toFloat()).toInt()
+            hudChibiView.layoutParams = LinearLayout.LayoutParams(headW, headH).apply {
+                marginEnd = dp(10)
+            }
+        } else {
+            hudChibiView.visibility = View.GONE
+        }
+        hudChibiView.isClickable = false
+        hudChibiView.isFocusable = false
+        val hudHeadCol = LinearLayout(this)
+        hudHeadCol.orientation = LinearLayout.VERTICAL
+        hudHeadCol.addView(hudText)
+        hudHeadCol.addView(hudMediaText, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
         ).apply { topMargin = dp(2) })
-        hudPanel.addView(hudTitleRow, LinearLayout.LayoutParams(
+        hudHeadCol.addView(hudTitleRow, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
         ).apply { topMargin = dp(6) })
+        val hudHeadRow = LinearLayout(this)
+        hudHeadRow.orientation = LinearLayout.HORIZONTAL
+        hudHeadRow.gravity = Gravity.TOP
+        hudHeadRow.addView(hudChibiView)
+        hudHeadRow.addView(hudHeadCol, LinearLayout.LayoutParams(
+            0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f
+        ))
+        hudPanel.addView(hudHeadRow)
         hudPanel.addView(hudCoreRow, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
         ).apply { topMargin = dp(6) })
@@ -1056,6 +1108,7 @@ class IjkPlayerActivity : ComponentActivity() {
             hudBox.translationX = hudBox.translationX.coerceIn(-dp(14).toFloat(), maxX)
             hudBox.translationY = hudBox.translationY.coerceIn(-dp(14).toFloat(), maxY)
         }
+        if (::fpsWindow.isInitialized) fpsWindow.applyVisibility()
         hudPanel.visibility = if (perfHudOn) View.VISIBLE else View.GONE
         netText.visibility =
             if (!perfHudOn && Prefs.showNetSpeed(this)) View.VISIBLE else View.GONE
@@ -1072,6 +1125,30 @@ class IjkPlayerActivity : ComponentActivity() {
         updateHudVisibility()
         refreshChipStates()
         toast(if (perfHudOn) "性能显示已开" else "性能显示已关")
+    }
+
+    /** v0.16.3: the standalone frame-rate window's toggle (「更多」
+     * grid). The figure is IJK's native output-fps readback — no
+     * root probe, no system nodes. */
+    private fun toggleFpsWindow() {
+        if (!::fpsWindow.isInitialized) return
+        fpsWindow.toggle()
+        fpsHudOn = fpsWindow.on
+        if (fpsHudOn) fpsWindow.tick()
+        toast(if (fpsHudOn) "帧率显示已开" else "帧率显示已关")
+    }
+
+    /** v0.16.5: 「比例」三档循环（适应 → 拉伸 → 裁剪），与 Exo 页
+     * 同名同序；落点是 fitSurface 的 surface 几何，即时生效。 */
+    private fun resizeLabel(): String = when (resizeMode) {
+        1 -> "拉伸"
+        2 -> "裁剪"
+        else -> "适应"
+    }
+
+    private fun cycleResizeMode() {
+        resizeMode = (resizeMode + 1) % 3
+        fitSurface()
     }
 
     /** A track's ff-format display string (codec / bit rate / frame
@@ -1571,6 +1648,7 @@ class IjkPlayerActivity : ComponentActivity() {
                     netText.text = if (isNetworkItem()) "⬇ ${formatRate(netRateSmooth)}" else "本地播放"
                 }
             }
+            if (fpsHudOn && ::fpsWindow.isInitialized) fpsWindow.tick()
             handler.postDelayed(this, 1_000)
         }
     }
@@ -1825,7 +1903,26 @@ class IjkPlayerActivity : ComponentActivity() {
         val dm = resources.displayMetrics
         val sw = dm.widthPixels
         val sh = dm.heightPixels
-        val scale = minOf(sw.toFloat() / vw, sh.toFloat() / vh)
+        // v0.16.5: 三档共用这处几何 — 适应等比贴合（min 缩放）、
+        // 裁剪等比铺满溢出裁掉（max 缩放、父布局居中裁剪）、
+        // 拉伸直接全屏（渲染层把帧拉满 surface）。
+        if (resizeMode == 1) {
+            val lp = surfaceView.layoutParams as FrameLayout.LayoutParams
+            if (lp.width != FrameLayout.LayoutParams.MATCH_PARENT ||
+                lp.height != FrameLayout.LayoutParams.MATCH_PARENT
+            ) {
+                lp.width = FrameLayout.LayoutParams.MATCH_PARENT
+                lp.height = FrameLayout.LayoutParams.MATCH_PARENT
+                lp.gravity = Gravity.CENTER
+                surfaceView.layoutParams = lp
+            }
+            return
+        }
+        val scale = if (resizeMode == 2) {
+            maxOf(sw.toFloat() / vw, sh.toFloat() / vh)
+        } else {
+            minOf(sw.toFloat() / vw, sh.toFloat() / vh)
+        }
         val w = (vw * scale).toInt()
         val h = (vh * scale).toInt()
         val lp = surfaceView.layoutParams as FrameLayout.LayoutParams
@@ -1960,6 +2057,8 @@ class IjkPlayerActivity : ComponentActivity() {
     private fun showMorePanel() {
         val rows = listOf<Triple<Int, () -> String, (View) -> Unit>>(
             Triple(R.drawable.ic_jibo_kernel, { "内核 · IJK" }, { showKernelPicker() }),
+            Triple(R.drawable.ic_jibo_ratio, { "比例 · ${resizeLabel()}" }, { cycleResizeMode() }),
+            Triple(R.drawable.ic_jibo_frames, { if (fpsHudOn) "帧率 · 开" else "帧率 · 关" }, { toggleFpsWindow() }),
             Triple(R.drawable.ic_jibo_mode, { modeChipRef?.text?.toString() ?: modeLabel() }, { cyclePlayMode() }),
             Triple(R.drawable.ic_jibo_ab, { abChipRef?.text?.toString() ?: "A-B" }, { cycleAbRepeat() }),
             Triple(R.drawable.ic_jibo_clock, { sleepChipRef?.text?.toString() ?: "睡眠" }, { showSleepDialog() }),

@@ -364,7 +364,7 @@ fun WallpaperBackground(file: File?, themeId: Int = -1, isLight: Boolean, blurLe
                 // calm lower half for exactly this job, so it gets a
                 // lighter veil than a user's own photo — heavy
                 // veiling would crush the art (and grey out the
-                // light 银白 palette under its wash).
+                // light 小极·银白 palette under its wash).
                 if (isLight) Color(0xFFF6F7F9).copy(alpha = if (bundled) 0.65f else 0.80f)
                 else Color.Black.copy(alpha = if (bundled) 0.40f else 0.55f)
             )

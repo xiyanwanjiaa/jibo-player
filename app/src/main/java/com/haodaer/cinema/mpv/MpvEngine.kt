@@ -569,6 +569,34 @@ class MpvEngine {
         }
     }
 
+    /** v0.16.5: 画面比例三档，与 Exo 页「比例」钮同名同序 —
+     * 0 适应 = keepaspect + panscan 0（保比例、带黑边）；
+     * 1 拉伸 = keepaspect no（忽略比例铺满）；
+     * 2 裁剪 = keepaspect + panscan 1（保比例裁满）。
+     * Runtime properties: apply immediately, survive loadfile
+     * on this handle, and reset with the handle — the same
+     * lifetime as the Exo page's PlayerView.resizeMode. */
+    fun setVideoScaleMode(mode: Int) {
+        try {
+            val b = bridge ?: return
+            when (mode) {
+                1 -> {
+                    b.setPropertyDouble("panscan", 0.0)
+                    b.setPropertyString("keepaspect", "no")
+                }
+                2 -> {
+                    b.setPropertyString("keepaspect", "yes")
+                    b.setPropertyDouble("panscan", 1.0)
+                }
+                else -> {
+                    b.setPropertyString("keepaspect", "yes")
+                    b.setPropertyDouble("panscan", 0.0)
+                }
+            }
+        } catch (_: Throwable) {
+        }
+    }
+
     /** Anime4K super-resolution (v0.15.2): [paths] are the extracted
      * .glsl files in chain order (Restore, then Upscale); an empty
      * list clears the chain. Runtime property — applies immediately
