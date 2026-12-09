@@ -2,7 +2,7 @@
 
 ![License: GPLv3](https://img.shields.io/badge/License-GPLv3-blue.svg) ![Platform: Android](https://img.shields.io/badge/Platform-Android-green.svg) ![Kotlin](https://img.shields.io/badge/Kotlin-Compose-7F52FF.svg) ![Version: 1.1](https://img.shields.io/badge/Version-1.1-orange.svg)
 
-> 一款为本地视频而生的播放器：手机里的文件、家里 NAS 上的片库。
+> 一款为本地视频而生的播放器：手机里的文件、家里 NAS 上的片库，有视频源就能看。
 
 极播是 Android 下的一个本地播放器。**无广告、无内购、无账号、不上传任何数据。** 打开就是片库，关掉什么都不留。片子在哪，它就直连过去播：SMB 和 WebDAV 原生支持，主力场景就是躺床上打开手机，接着昨晚的那一集往下看。
 
