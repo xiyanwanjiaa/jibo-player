@@ -1,0 +1,213 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>极播 · 有视频源就能看</title>
+<meta name="description" content="极播是 Android 下的一个本地播放器：无广告、无内购、无账号、不上传任何数据。SMB 和 WebDAV 原生支持，手机里的文件、家里 NAS 上的片库，有视频源就能看。">
+<style>
+  :root{
+    --bg:#081120;
+    --bg2:#0b1a30;
+    --surface:#0e2138;
+    --surface2:#12283f;
+    --border:#1d3a55;
+    --text:#e8f0f8;
+    --muted:#9db4c8;
+    --accent:#22c9b8;
+    --accent2:#38bdf8;
+    --radius:14px;
+  }
+  *{box-sizing:border-box;margin:0;padding:0}
+  html{scroll-behavior:smooth}
+  body{
+    background:var(--bg);
+    color:var(--text);
+    font-family:"Segoe UI","Microsoft YaHei","PingFang SC","Hiragino Sans GB",system-ui,sans-serif;
+    line-height:1.7;
+    -webkit-font-smoothing:antialiased;
+  }
+  a{color:var(--accent2);text-decoration:none}
+  a:hover{text-decoration:underline}
+  .wrap{max-width:1020px;margin:0 auto;padding:0 20px}
+
+  /* 顶部 */
+  header{
+    position:relative;
+    background:radial-gradient(900px 420px at 50% -120px,#14406b 0%,var(--bg2) 55%,var(--bg) 100%);
+    border-bottom:1px solid var(--border);
+    text-align:center;
+    padding:72px 20px 56px;
+  }
+  .logo{
+    display:inline-flex;align-items:center;gap:14px;
+  }
+  .logo-mark{
+    width:52px;height:52px;border-radius:14px;overflow:hidden;
+    display:inline-flex;align-items:center;justify-content:center;
+  }
+  .logo-mark img{width:100%;height:100%;display:block}
+  .logo-name{font-size:44px;font-weight:700;letter-spacing:4px}
+  .tagline{margin-top:14px;font-size:19px;color:var(--text)}
+  .intro{margin:14px auto 0;max-width:640px;color:var(--muted);font-size:15.5px}
+  .actions{margin-top:30px;display:flex;gap:14px;justify-content:center;flex-wrap:wrap}
+  .btn{
+    display:inline-block;padding:12px 30px;border-radius:10px;
+    font-size:16px;font-weight:600;
+  }
+  .btn-primary{
+    background:linear-gradient(90deg,var(--accent),var(--accent2));
+    color:#04222b;
+  }
+  .btn-primary:hover{text-decoration:none;filter:brightness(1.08)}
+  .btn-ghost{
+    border:1px solid var(--border);color:var(--text);background:var(--surface);
+  }
+  .btn-ghost:hover{text-decoration:none;border-color:var(--accent)}
+  .meta{margin-top:16px;color:var(--muted);font-size:13px}
+
+  /* 区块 */
+  section{padding:52px 0 8px}
+  h2{font-size:24px;font-weight:700;margin-bottom:8px}
+  .sec-sub{color:var(--muted);font-size:15px;margin-bottom:22px}
+
+  /* 截图 */
+  .shot{
+    background:var(--surface);
+    border:1px solid var(--border);
+    border-radius:var(--radius);
+    padding:10px;
+    margin-bottom:26px;
+  }
+  .shot img{display:block;width:100%;height:auto;border-radius:8px}
+  .shot figcaption{color:var(--muted);font-size:13.5px;padding:10px 6px 2px}
+  .shots-row{display:flex;gap:26px}
+  .shots-row .shot{flex:1;min-width:0}
+  @media (max-width:680px){.shots-row{flex-direction:column}}
+
+  /* 功能 */
+  .grid{
+    display:grid;grid-template-columns:repeat(2,1fr);gap:16px;
+  }
+  @media (max-width:680px){.grid{grid-template-columns:1fr}}
+  .card{
+    background:var(--surface);
+    border:1px solid var(--border);
+    border-radius:var(--radius);
+    padding:20px 22px;
+  }
+  .card h3{font-size:17px;margin-bottom:6px}
+  .card p{color:var(--muted);font-size:14.5px}
+
+  /* 页脚 */
+  footer{
+    margin-top:64px;
+    border-top:1px solid var(--border);
+    background:var(--bg2);
+    padding:28px 20px 36px;
+    text-align:center;
+    color:var(--muted);
+    font-size:14px;
+  }
+  footer .credit{color:var(--text);margin-bottom:6px}
+</style>
+</head>
+<body>
+
+<header>
+  <div class="logo">
+    <span class="logo-mark"><img src="img/icon.png" alt="极播图标"></span>
+    <span class="logo-name">极播</span>
+  </div>
+  <p class="tagline">有视频源就能看</p>
+  <p class="intro">极播是 Android 下的一个本地播放器。无广告、无内购、无账号、不上传任何数据。打开就是片库，关掉什么都不留。片子在哪，它就直连过去播：SMB 和 WebDAV 原生支持，主力场景就是躺床上打开手机，接着昨晚的那一集往下看。</p>
+  <div class="actions">
+    <a class="btn btn-primary" href="https://github.com/xiyanwanjiaa/jibo-player/releases/latest">下载最新版</a>
+    <a class="btn btn-ghost" href="https://github.com/xiyanwanjiaa/jibo-player">GitHub 仓库</a>
+  </div>
+  <p class="meta">Android 8.0 及以上 · arm64 · 免费 · 开源（GPLv3）</p>
+</header>
+
+<main class="wrap">
+
+  <section>
+    <h2>界面一览</h2>
+    <p class="sec-sub">下面三张是现行版本（1.1）的真机截图。</p>
+
+    <div class="shots-row">
+      <figure class="shot">
+        <img src="screenshots/shot-home.png" alt="极播主页海报墙（真机截图）">
+        <figcaption>主页海报墙：层级浏览和文件本来的结构一模一样，剧集自动聚合，2:3 海报墙陈列。</figcaption>
+      </figure>
+
+      <figure class="shot">
+        <img src="screenshots/shot-themes.png" alt="极播七套小极主题（真机截图）">
+        <figcaption>七套主题：看板娘小极一个人撑七套，换主题就是给她换一套颜色的风衣、鞋子和发尾渐变。默认那套青绿叫「小极·原色」。</figcaption>
+      </figure>
+    </div>
+
+    <figure class="shot">
+      <img src="screenshots/shot-player.png" alt="极播播放页与性能悬浮窗（真机截图）">
+      <figcaption>播放页与性能悬浮窗：当前解码器与档位、CPU 逐核频率、GPU 频率与占用、五路温度、实时网速、本条目已耗电量，一眼全看见。</figcaption>
+    </figure>
+  </section>
+
+  <section>
+    <h2>它能做什么</h2>
+    <p class="sec-sub">功能就这些，都已经在发布的版本里。</p>
+
+    <div class="grid">
+      <div class="card">
+        <h3>三内核，四档解码</h3>
+        <p>ExoPlayer 默认，IJK、MPV 可切换；硬件+ / 硬件 / 软件+ / 软件四档解码播放中随时换，个别疑难文件换个内核就是另一条路。Hi10P 这类喂给硬解会假死的片，提前认出来自动改走软解。</p>
+      </div>
+      <div class="card">
+        <h3>媒体库</h3>
+        <p>层级浏览和文件本来的结构一模一样；源归属可选自动 / 电影 / 剧集，单个条目、单个文件夹都能手动改归属或钉入片库；剧集自动聚合，2:3 海报墙陈列。</p>
+      </div>
+      <div class="card">
+        <h3>海报刮削不用操心</h3>
+        <p>豆瓣（免 Key）、Bangumi / AniList / Jikan、TVmaze、TMDB 多源逐级兜底，某个源不通自动跳过；本地海报优先；全网都没匹配上的，自动抓帧生成预览，不留空白占位。</p>
+      </div>
+      <div class="card">
+        <h3>极帧画质引擎</h3>
+        <p>自研的超分（Anime4K 智能链）、补帧（时域重采样平滑）、极臻色彩（固定预设的色彩修复，与超分互斥、默认关），加上一套给它们算总账的 GPU 调度：够用就好，热了、丢帧了自己让档。</p>
+      </div>
+      <div class="card">
+        <h3>性能悬浮窗</h3>
+        <p>播放页可开可拖动的悬浮窗，面板一角还坐着看视频的 Q 版小极。读不到的标「不可读」，估算的标「估算」，不用假数字凑版面。另有一个独立的实际帧率小窗，显示三个内核各自实测的输出帧率，绝不拿片源帧率充数。</p>
+      </div>
+      <div class="card">
+        <h3>字幕三路都通</h3>
+        <p>内嵌字幕直接选（默认优先中文），同目录外挂字幕自动挂载，在线字幕可搜索下载（ASSRT 等多源）。</p>
+      </div>
+      <div class="card">
+        <h3>DLNA 投屏</h3>
+        <p>播放页一键投到局域网电视，手机代理供流，SMB / WebDAV / 本机文件统一转成电视能播的流，全程局域网离线。</p>
+      </div>
+      <div class="card">
+        <h3>你的数据，都长在你自己手里</h3>
+        <p>观看历史、五星评分、收藏、书签、单片记忆、耗电记录，全部只存本机。备份与恢复能把媒体源、观看进度、评分、收藏、耗电记录、自定义壁纸与全部设置一键打包成一个文件，换机、重装时导入原样恢复。</p>
+      </div>
+    </div>
+  </section>
+
+  <section>
+    <h2>下载与反馈</h2>
+    <p class="sec-sub">到 Releases 下载最新版 APK，装到手机上直接用，不用自己构建。需要 Android 8.0 及以上、arm64 设备。发现问题可以到仓库的 Issues 里提；如果是播放或性能问题，把片子的编码信息和机型一并写上，能省很多来回。</p>
+    <div class="actions" style="justify-content:flex-start;margin-top:4px">
+      <a class="btn btn-primary" href="https://github.com/xiyanwanjiaa/jibo-player/releases/latest">去下载</a>
+      <a class="btn btn-ghost" href="https://github.com/xiyanwanjiaa/jibo-player/issues">反馈问题</a>
+    </div>
+  </section>
+
+</main>
+
+<footer>
+  <p class="credit">戏言玩家 与 Muse 好大儿 共同制作</p>
+  <p><a href="https://xiyanwanjiaa.github.io/jiqing/xiaoji.html">看板娘小极 →</a> · <a href="https://xiyanwanjiaa.github.io/jiqing/">同系列：极清 →</a></p>
+  <p>极播以 <a href="https://github.com/xiyanwanjiaa/jibo-player/blob/main/LICENSE">GPLv3</a> 开源 · <a href="https://github.com/xiyanwanjiaa/jibo-player">github.com/xiyanwanjiaa/jibo-player</a></p>
+</footer>
+
+</body>
+</html>
