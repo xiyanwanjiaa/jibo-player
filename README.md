@@ -1,6 +1,6 @@
 # 极播
 
-![License: GPLv3](https://img.shields.io/badge/License-GPLv3-blue.svg) ![Platform: Android](https://img.shields.io/badge/Platform-Android-green.svg) ![Kotlin](https://img.shields.io/badge/Kotlin-Compose-7F52FF.svg) ![Version: 1.1](https://img.shields.io/badge/Version-1.1-orange.svg)
+![License: GPLv3](https://img.shields.io/badge/License-GPLv3-blue.svg) ![Platform: Android](https://img.shields.io/badge/Platform-Android-green.svg) ![Kotlin](https://img.shields.io/badge/Kotlin-Compose-7F52FF.svg) ![Version: 1.12](https://img.shields.io/badge/Version-1.12-orange.svg)
 
 > 一款为本地视频而生的播放器：手机里的文件、家里 NAS 上的片库，有视频源就能看。
 
@@ -31,6 +31,18 @@
 </p>
 <p align="center">
   <img src="docs/screenshots/shot-player.png" width="720" alt="播放页与性能悬浮窗" />
+</p>
+<p align="center">
+  <img src="docs/screenshots/tablet-movie.png" width="720" alt="平板模式横屏电影页（示意图）" />
+</p>
+<p align="center">
+  <img src="docs/screenshots/tablet-detail.png" width="720" alt="平板模式横屏详情页（示意图）" />
+</p>
+<p align="center">
+  <img src="docs/screenshots/tablet-settings.png" width="720" alt="平板模式横屏设置页（示意图）" />
+</p>
+<p align="center">
+  <img src="docs/screenshots/tablet-home.png" width="720" alt="平板模式横屏主页（示意图）" />
 </p>
 
 ---
