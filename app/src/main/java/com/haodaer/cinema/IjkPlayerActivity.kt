@@ -99,7 +99,7 @@ import tv.danmaku.ijk.media.player.misc.ITrackInfo
  * Exo side). The pinned function-row head — 锁定 / 性能 / 耗电 —
  * matches the Exo page, power records included (shared store).
  */
-class IjkPlayerActivity : ComponentActivity() {
+class IjkPlayerActivity : ComponentActivity(), ModalHudHost {
 
     companion object {
         @Volatile
@@ -294,6 +294,39 @@ class IjkPlayerActivity : ComponentActivity() {
     private lateinit var netText: TextView
     private var hudCoreCells: List<Triple<TextView, TextView, TextView>> = emptyList()
     private var perfHudOn = false
+
+    // v0.16.6: modal hold (see ModalHudHost) — while any sheet or
+    // dialog floats above this page, the performance HUD stands
+    // down instead of shining through beside the panel; the fps
+    // window is suppressed alongside. Nested sheets nest the count,
+    // and updateHudVisibility honours the hold on every call, so
+    // nothing can sneak the panel back mid-dialog.
+    private var modalHold = 0
+
+    override fun onModalShown() {
+        modalHold++
+        if (::fpsWindow.isInitialized) {
+            fpsWindow.suppressed = true
+            fpsWindow.applyVisibility()
+        }
+        updateHudVisibility()
+    }
+
+    override fun onModalHidden() {
+        if (modalHold > 0) modalHold--
+        if (modalHold == 0 && ::fpsWindow.isInitialized) {
+            fpsWindow.suppressed = false
+        }
+        updateHudVisibility()
+    }
+
+    /** Pair a dialog built on this page with the modal hold. Only
+     * for dialogs without their own dismiss listener — the info /
+     * EQ sheets chain onModalHidden into theirs instead. */
+    private fun trackModal(dlg: Dialog) {
+        onModalShown()
+        dlg.setOnDismissListener { onModalHidden() }
+    }
     // v0.16.3: the standalone fps window.
     private lateinit var fpsWindow: FpsFloatWindow
     private var fpsHudOn = false
@@ -926,6 +959,9 @@ class IjkPlayerActivity : ComponentActivity() {
             setSpeedIndex(item.itemId)
             true
         }
+        // v0.16.6: the popup menu is a modal window too — HUD holds.
+        popup.setOnDismissListener { onModalHidden() }
+        onModalShown()
         popup.show()
     }
 
@@ -1083,8 +1119,15 @@ class IjkPlayerActivity : ComponentActivity() {
                     val maxY = (root.height - dp(14) - v.height).coerceAtLeast(0).toFloat()
                     v.translationX = (startTX + e.rawX - downRawX)
                         .coerceIn(-dp(14).toFloat(), maxX)
-                    v.translationY = (startTY + e.rawY - downRawY)
-                        .coerceIn(-dp(14).toFloat(), maxY)
+                    // v0.16.6: same top-bar clearance floor as
+                    // updateHudVisibility — a drag may not park the
+                    // panel over the title/status lines.
+                    // v0.16.8: clampHudY, not coerceIn — maxY can
+                    // dip below the 62dp floor mid-layout (empty
+                    // range crash, field report 2026-12-10).
+                    v.translationY = clampHudY(
+                        startTY + e.rawY - downRawY, dp(62).toFloat(), maxY
+                    )
                     true
                 }
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
@@ -1102,11 +1145,23 @@ class IjkPlayerActivity : ComponentActivity() {
             hudBox.visibility = View.GONE
             return
         }
+        // v0.16.6: a modal sheet is up — the HUD stays down.
+        if (modalHold > 0) {
+            hudBox.visibility = View.GONE
+            return
+        }
         if (hudBox.width > 0 && root.width > 0) {
             val maxX = (root.width - dp(14) - hudBox.width).coerceAtLeast(0).toFloat()
             val maxY = (root.height - dp(14) - hudBox.height).coerceAtLeast(0).toFloat()
             hudBox.translationX = hudBox.translationX.coerceIn(-dp(14).toFloat(), maxX)
-            hudBox.translationY = hudBox.translationY.coerceIn(-dp(14).toFloat(), maxY)
+            // v0.16.6: top-bar clearance floor — the panel's top edge
+            // (topMargin 14 + translation) may not rise into the
+            // title + status-line zone (~76dp), the overlap the user
+            // screenshotted on 2026-12-10. Applies to positions
+            // restored from Prefs as well as fresh drags.
+            // v0.16.8: clampHudY — coerceIn threw on the empty
+            // range when maxY hit 0 during rotation (field crash).
+            hudBox.translationY = clampHudY(hudBox.translationY, dp(62).toFloat(), maxY)
         }
         if (::fpsWindow.isInitialized) fpsWindow.applyVisibility()
         hudPanel.visibility = if (perfHudOn) View.VISIBLE else View.GONE
@@ -1138,17 +1193,26 @@ class IjkPlayerActivity : ComponentActivity() {
         toast(if (fpsHudOn) "帧率显示已开" else "帧率显示已关")
     }
 
-    /** v0.16.5: 「比例」三档循环（适应 → 拉伸 → 裁剪），与 Exo 页
-     * 同名同序；落点是 fitSurface 的 surface 几何，即时生效。 */
+    /** v0.16.5: 「比例」三档（适应 / 拉伸 / 裁剪），与 Exo 页
+     * 同名同序；落点是 fitSurface 的 surface 几何，即时生效。
+     * v0.16.6: 交互改点开点选（用户亲点）——弹出三档列表、当前
+     * 档打勾，不再点一下轮换一档。档位与记忆口径不动：不落盘、
+     * 进页默认适应。 */
     private fun resizeLabel(): String = when (resizeMode) {
         1 -> "拉伸"
         2 -> "裁剪"
         else -> "适应"
     }
 
-    private fun cycleResizeMode() {
-        resizeMode = (resizeMode + 1) % 3
-        fitSurface()
+    private fun showResizeChooser() {
+        PlayerDialogs.showChoice(
+            this, "画面比例", listOf("适应", "拉伸", "裁剪"), checked = resizeMode
+        ) { which ->
+            if (which != resizeMode) {
+                resizeMode = which
+                fitSurface()
+            }
+        }
     }
 
     /** A track's ff-format display string (codec / bit rate / frame
@@ -2057,7 +2121,7 @@ class IjkPlayerActivity : ComponentActivity() {
     private fun showMorePanel() {
         val rows = listOf<Triple<Int, () -> String, (View) -> Unit>>(
             Triple(R.drawable.ic_jibo_kernel, { "内核 · IJK" }, { showKernelPicker() }),
-            Triple(R.drawable.ic_jibo_ratio, { "比例 · ${resizeLabel()}" }, { cycleResizeMode() }),
+            Triple(R.drawable.ic_jibo_ratio, { "比例 · ${resizeLabel()}" }, { showResizeChooser() }),
             Triple(R.drawable.ic_jibo_frames, { if (fpsHudOn) "帧率 · 开" else "帧率 · 关" }, { toggleFpsWindow() }),
             Triple(R.drawable.ic_jibo_mode, { modeChipRef?.text?.toString() ?: modeLabel() }, { cyclePlayMode() }),
             Triple(R.drawable.ic_jibo_ab, { abChipRef?.text?.toString() ?: "A-B" }, { cycleAbRepeat() }),
@@ -2109,6 +2173,7 @@ class IjkPlayerActivity : ComponentActivity() {
             lp.setMargins(dp(4), dp(4), dp(4), dp(4))
             grid.addView(tv, lp)
         }
+        trackModal(dlg)
         dlg.show()
         scheduleHide()
     }
@@ -2740,13 +2805,14 @@ class IjkPlayerActivity : ComponentActivity() {
 
         val scroll = ScrollView(this).apply { addView(rootCol) }
         dlg.setContentView(scroll)
-        dlg.setOnDismissListener { saveEqState() }
+        dlg.setOnDismissListener { saveEqState(); onModalHidden() }
         dlg.window?.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
         dlg.window?.setLayout(
             WindowManager.LayoutParams.MATCH_PARENT,
             WindowManager.LayoutParams.WRAP_CONTENT
         )
         dlg.window?.setGravity(Gravity.BOTTOM)
+        onModalShown()
         dlg.show()
     }
 
@@ -2878,7 +2944,9 @@ class IjkPlayerActivity : ComponentActivity() {
             if (infoTextView === tv) infoTextView = null
             if (infoCoreBox === coreBox) infoCoreBox = null
             if (infoTextViewBottom === tvBottom) infoTextViewBottom = null
+            onModalHidden()
         }
+        onModalShown()
         dlg.show()
     }
 

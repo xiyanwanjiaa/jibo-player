@@ -100,7 +100,7 @@ import com.haodaer.cinema.mpv.SmbPositionalSource
  * for now. Decoding is hwdec=auto — hardware when the SoC
  * offers the format, honest software decode otherwise.
  */
-class MpvPlayerActivity : ComponentActivity() {
+class MpvPlayerActivity : ComponentActivity(), ModalHudHost {
 
     companion object {
         @Volatile
@@ -306,6 +306,40 @@ class MpvPlayerActivity : ComponentActivity() {
     private lateinit var netText: TextView
     private var hudCoreCells: List<Triple<TextView, TextView, TextView>> = emptyList()
     private var perfHudOn = false
+
+    // v0.16.6: modal hold (see ModalHudHost) — while any sheet or
+    // dialog floats above this page, the performance HUD stands
+    // down instead of shining through beside the panel; the fps
+    // window is suppressed alongside. Nested sheets nest the count,
+    // and updateHudVisibility honours the hold on every call (the
+    // stats loop and control fades included), so nothing can sneak
+    // the panel back mid-dialog.
+    private var modalHold = 0
+
+    override fun onModalShown() {
+        modalHold++
+        if (::fpsWindow.isInitialized) {
+            fpsWindow.suppressed = true
+            fpsWindow.applyVisibility()
+        }
+        updateHudVisibility()
+    }
+
+    override fun onModalHidden() {
+        if (modalHold > 0) modalHold--
+        if (modalHold == 0 && ::fpsWindow.isInitialized) {
+            fpsWindow.suppressed = false
+        }
+        updateHudVisibility()
+    }
+
+    /** Pair a dialog built on this page with the modal hold. Only
+     * for dialogs without their own dismiss listener — the info /
+     * EQ sheets chain onModalHidden into theirs instead. */
+    private fun trackModal(dlg: Dialog) {
+        onModalShown()
+        dlg.setOnDismissListener { onModalHidden() }
+    }
     // v0.16.3: the standalone fps window.
     private lateinit var fpsWindow: FpsFloatWindow
     private var fpsHudOn = false
@@ -794,7 +828,9 @@ class MpvPlayerActivity : ComponentActivity() {
         addIcon(iconBtn(R.drawable.ic_jibo_perf, "性能") { togglePerfHud() }.also { perfChipRef = it })
         addIcon(iconBtn(R.drawable.ic_jibo_power, "耗电") { togglePowerRecording() }.also { powerChipRef = it })
         addIcon(iconBtn(R.drawable.ic_jibo_sr, "超分") { toggleSuperRes() }.also { srChipRef = it })
-        addIcon(iconBtn(R.drawable.ic_jibo_enhance, "臻彩") { toggleEnhance() }.also { enhanceChipRef = it })
+        // v0.16.8: the chip OPENS the tier chooser (below); the
+        // plain on/off flip lives in the chooser's 「关」 row.
+        addIcon(iconBtn(R.drawable.ic_jibo_enhance, "臻彩") { showEnhanceChooser() }.also { enhanceChipRef = it })
         addIcon(iconBtn(R.drawable.ic_jibo_refresh, "高刷") { toggleHighRefresh() }.also { hrChipRef = it })
         addIcon(iconBtn(R.drawable.ic_jibo_frames, "补帧") { toggleInterp() }.also { interpChipRef = it })
         iconRow.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f))
@@ -2310,6 +2346,36 @@ class MpvPlayerActivity : ComponentActivity() {
         DiagLog.log("播放", "MPV 超分 ${if (on) "开" else "关"}")
     }
 
+    /** v0.16.8: 臻彩改点开点选（用户亲点，与比例同病同治）——
+     * chip 点开弹四行列表（关 / 通用 / 动漫 / 真人），当前档
+     * 高亮，明着选；不再点一下只翻开关、档位还得去设置里换。
+     * 形态与 showResizeChooser 同款（PlayerDialogs 选中态）。
+     * 口径不动：开档仍与超分互斥，选「关」只关臻彩，档位仍
+     * 落 mpvEnhanceTier 偏好（与设置页共用一份）。 */
+    private fun showEnhanceChooser() {
+        val on = Prefs.mpvEnhance(this)
+        val checked = if (on) Prefs.mpvEnhanceTier(this).coerceIn(0, 2) + 1 else 0
+        PlayerDialogs.showChoice(
+            this, "臻彩", listOf("关", "通用", "动漫", "真人"), checked = checked
+        ) { which ->
+            when {
+                which == 0 -> if (on) toggleEnhance()
+                !on -> {
+                    Prefs.setMpvEnhanceTier(this, which - 1)
+                    toggleEnhance()
+                }
+                else -> {
+                    Prefs.setMpvEnhanceTier(this, which - 1)
+                    applySuperRes()
+                    smartFeedforward("臻彩档位变更")
+                    refreshChipStates()
+                    toast("极臻色彩 · ${enhTiers[which - 1].label}")
+                    DiagLog.log("播放", "极臻色彩档位 ${enhTiers[which - 1].label}")
+                }
+            }
+        }
+    }
+
     /** 至臻色彩 chip (v0.15.54): the fixed-preset enhancement
      * — same three-faced state pattern as 超分 (chip + settings
      * switch + this pref), mutually exclusive with it. */
@@ -2562,7 +2628,7 @@ class MpvPlayerActivity : ComponentActivity() {
     private fun showMorePanel() {
         val rows = listOf<Triple<Int, () -> String, (View) -> Unit>>(
             Triple(R.drawable.ic_jibo_kernel, { "内核 · MPV" }, { showKernelPicker() }),
-            Triple(R.drawable.ic_jibo_ratio, { "比例 · ${resizeLabel()}" }, { cycleResizeMode() }),
+            Triple(R.drawable.ic_jibo_ratio, { "比例 · ${resizeLabel()}" }, { showResizeChooser() }),
             Triple(R.drawable.ic_jibo_frames, { if (fpsHudOn) "帧率 · 开" else "帧率 · 关" }, { toggleFpsWindow() }),
             Triple(R.drawable.ic_jibo_mode, { modeChipRef?.text?.toString() ?: modeLabel() }, { cyclePlayMode() }),
             Triple(R.drawable.ic_jibo_ab, { abChipRef?.text?.toString() ?: "A-B" }, { cycleAbRepeat() }),
@@ -2616,6 +2682,7 @@ class MpvPlayerActivity : ComponentActivity() {
             lp.setMargins(dp(4), dp(4), dp(4), dp(4))
             grid.addView(tv, lp)
         }
+        trackModal(dlg)
         dlg.show()
         scheduleHide()
     }
@@ -2906,6 +2973,9 @@ class MpvPlayerActivity : ComponentActivity() {
             setSpeedIndex(item.itemId)
             true
         }
+        // v0.16.6: the popup menu is a modal window too — HUD holds.
+        popup.setOnDismissListener { onModalHidden() }
+        onModalShown()
         popup.show()
     }
 
@@ -3063,8 +3133,15 @@ class MpvPlayerActivity : ComponentActivity() {
                     val maxY = (root.height - dp(14) - v.height).coerceAtLeast(0).toFloat()
                     v.translationX = (startTX + e.rawX - downRawX)
                         .coerceIn(-dp(14).toFloat(), maxX)
-                    v.translationY = (startTY + e.rawY - downRawY)
-                        .coerceIn(-dp(14).toFloat(), maxY)
+                    // v0.16.6: same top-bar clearance floor as
+                    // updateHudVisibility — a drag may not park the
+                    // panel over the title/status lines.
+                    // v0.16.8: clampHudY, not coerceIn — maxY can
+                    // dip below the 62dp floor mid-layout (empty
+                    // range crash, field report 2026-12-10).
+                    v.translationY = clampHudY(
+                        startTY + e.rawY - downRawY, dp(62).toFloat(), maxY
+                    )
                     true
                 }
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
@@ -3082,11 +3159,23 @@ class MpvPlayerActivity : ComponentActivity() {
             hudBox.visibility = View.GONE
             return
         }
+        // v0.16.6: a modal sheet is up — the HUD stays down.
+        if (modalHold > 0) {
+            hudBox.visibility = View.GONE
+            return
+        }
         if (hudBox.width > 0 && root.width > 0) {
             val maxX = (root.width - dp(14) - hudBox.width).coerceAtLeast(0).toFloat()
             val maxY = (root.height - dp(14) - hudBox.height).coerceAtLeast(0).toFloat()
             hudBox.translationX = hudBox.translationX.coerceIn(-dp(14).toFloat(), maxX)
-            hudBox.translationY = hudBox.translationY.coerceIn(-dp(14).toFloat(), maxY)
+            // v0.16.6: top-bar clearance floor — the panel's top edge
+            // (topMargin 14 + translation) may not rise into the
+            // title + status-line zone (~76dp), the overlap the user
+            // screenshotted on 2026-12-10. Applies to positions
+            // restored from Prefs as well as fresh drags.
+            // v0.16.8: clampHudY — coerceIn threw on the empty
+            // range when maxY hit 0 during rotation (field crash).
+            hudBox.translationY = clampHudY(hudBox.translationY, dp(62).toFloat(), maxY)
         }
         if (::fpsWindow.isInitialized) fpsWindow.applyVisibility()
         hudPanel.visibility = if (perfHudOn) View.VISIBLE else View.GONE
@@ -3118,18 +3207,28 @@ class MpvPlayerActivity : ComponentActivity() {
         toast(if (fpsHudOn) "帧率显示已开" else "帧率显示已关")
     }
 
-    /** v0.16.5: 「比例」三档循环（适应 → 拉伸 → 裁剪），与 Exo 页
-     * 同名同序；经 MpvEngine 落到 keepaspect/panscan，即时生效。 */
+    /** v0.16.5: 「比例」三档（适应 / 拉伸 / 裁剪），与 Exo 页
+     * 同名同序；经 MpvEngine 落到 keepaspect/panscan，即时生效。
+     * v0.16.6: 交互改点开点选（用户亲点）——弹出三档列表、当前
+     * 档打勾，不再点一下轮换一档（轮换看不见全貌，也分不清原
+     * 来在哪档；形态对齐 MX 显示比例 / Just+ 长按列表一派）。
+     * 档位与记忆口径不动：不落盘、进页默认适应。 */
     private fun resizeLabel(): String = when (resizeMode) {
         1 -> "拉伸"
         2 -> "裁剪"
         else -> "适应"
     }
 
-    private fun cycleResizeMode() {
-        resizeMode = (resizeMode + 1) % 3
-        player?.setVideoScaleMode(resizeMode)
-        fitSurface()
+    private fun showResizeChooser() {
+        PlayerDialogs.showChoice(
+            this, "画面比例", listOf("适应", "拉伸", "裁剪"), checked = resizeMode
+        ) { which ->
+            if (which != resizeMode) {
+                resizeMode = which
+                player?.setVideoScaleMode(resizeMode)
+                fitSurface()
+            }
+        }
     }
 
     /** A track's ff-format display string (codec / bit rate / frame
@@ -4995,13 +5094,14 @@ class MpvPlayerActivity : ComponentActivity() {
 
         val scroll = ScrollView(this).apply { addView(rootCol) }
         dlg.setContentView(scroll)
-        dlg.setOnDismissListener { saveEqState() }
+        dlg.setOnDismissListener { saveEqState(); onModalHidden() }
         dlg.window?.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
         dlg.window?.setLayout(
             WindowManager.LayoutParams.MATCH_PARENT,
             WindowManager.LayoutParams.WRAP_CONTENT
         )
         dlg.window?.setGravity(Gravity.BOTTOM)
+        onModalShown()
         dlg.show()
     }
 
@@ -5145,7 +5245,9 @@ class MpvPlayerActivity : ComponentActivity() {
             if (infoTextView === tv) infoTextView = null
             if (infoCoreBox === coreBox) infoCoreBox = null
             if (infoTextViewBottom === tvBottom) infoTextViewBottom = null
+            onModalHidden()
         }
+        onModalShown()
         dlg.show()
     }
 
@@ -5585,13 +5687,16 @@ class MpvPlayerActivity : ComponentActivity() {
             .apply {
                 // v0.15.26: at least the sheet colour joins the family;
                 // the stock title/message text rides along unchanged.
+                // v0.16.6: the modal hold rides along too.
                 setOnShowListener {
+                    onModalShown()
                     window?.setBackgroundDrawable(GradientDrawable().apply {
                         shape = GradientDrawable.RECTANGLE
                         cornerRadius = dp(16).toFloat()
                         setColor(0xF21B1E24.toInt())
                     })
                 }
+                setOnDismissListener { onModalHidden() }
             }
 
     private fun showHint(msg: String) {

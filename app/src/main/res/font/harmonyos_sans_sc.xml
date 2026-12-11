@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  v0.16.6: HarmonyOS Sans SC — the same UI face as 极清 (user call:
+  the family shares one typeface). Static instances (400/500/700)
+  instanced from Huawei's official variable font and subset to
+  GB2312-complete + common-extension ideographs; see About credits.
+-->
+<font-family xmlns:android="http://schemas.android.com/apk/res/android">
+    <font
+        android:fontStyle="normal"
+        android:fontWeight="400"
+        android:font="@font/harmonyos_sans_sc_regular" />
+    <font
+        android:fontStyle="normal"
+        android:fontWeight="500"
+        android:font="@font/harmonyos_sans_sc_medium" />
+    <font
+        android:fontStyle="normal"
+        android:fontWeight="700"
+        android:font="@font/harmonyos_sans_sc_bold" />
+</font-family>

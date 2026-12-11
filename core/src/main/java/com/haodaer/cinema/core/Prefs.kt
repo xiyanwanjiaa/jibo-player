@@ -1090,4 +1090,21 @@ object Prefs {
             .putBoolean("sort_${page}_asc", ascending)
             .apply()
     }
+
+    private const val KEY_TABLET_MODE = "tablet_mode"
+
+    /** v0.16.7: tablet mode — a MANUAL switch (user ruling
+     * 2026-12-10: a button, not window-size auto-detection). On =
+     * the whole app switches to the wide layout (denser poster
+     * grid, detail/settings dual panes, side nav rail); off = the
+     * historical phone layout, byte-for-byte. Default off. The
+     * shell (CinemaRoot) owns the live state; this pref is just
+     * its persistence. */
+    fun tabletMode(context: Context): Boolean =
+        SecurePrefs.get(context).getBoolean(KEY_TABLET_MODE, false)
+
+    fun setTabletMode(context: Context, on: Boolean) {
+        SecurePrefs.get(context).edit()
+            .putBoolean(KEY_TABLET_MODE, on).apply()
+    }
 }

@@ -217,6 +217,8 @@ fun HomeScreen(
     savedFilters: Map<String, Int> = emptyMap(),
     onFilterSave: (String, Int) -> Unit = { _, _ -> }
 ) {
+    val tablet = LocalTabletMode.current
+    val form = LocalWideForm.current
     val byUri = items.associateBy { it.uri }
     var filter by remember { mutableIntStateOf(savedFilters[scrollKey] ?: FILTER_ALL) }
     val gridState = rememberLazyGridState(savedScroll[scrollKey]?.first ?: 0, savedScroll[scrollKey]?.second ?: 0)
@@ -347,7 +349,7 @@ fun HomeScreen(
         } else if (recent.isEmpty()) {
             EmptyHint(Icons.Filled.Movie, "这个筛选下没有条目。")
         }
-        LazyVerticalGrid(state = gridState, columns = GridCells.Fixed(3), horizontalArrangement = Arrangement.spacedBy(12.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
+        LazyVerticalGrid(state = gridState, columns = posterGridCells(tablet, form), horizontalArrangement = Arrangement.spacedBy(12.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
             items(recent, key = { it.item.uri }) { entry ->
                 val item = entry.item
                 val show = entry.show
@@ -418,6 +420,8 @@ fun MovieScreen(
     onFilterSave: (String, Int) -> Unit = { _, _ -> }
 ) {
     val context = LocalContext.current
+    val tablet = LocalTabletMode.current
+    val form = LocalWideForm.current
     var filter by remember { mutableIntStateOf(savedFilters[scrollKey] ?: FILTER_ALL) }
     val gridState = rememberLazyGridState(savedScroll[scrollKey]?.first ?: 0, savedScroll[scrollKey]?.second ?: 0)
     DisposableEffect(Unit) {
@@ -470,7 +474,7 @@ fun MovieScreen(
                 Text("添加电影", maxLines = 1, softWrap = false)
             }
         }
-        LazyVerticalGrid(state = gridState, columns = GridCells.Fixed(3), horizontalArrangement = Arrangement.spacedBy(12.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
+        LazyVerticalGrid(state = gridState, columns = posterGridCells(tablet, form), horizontalArrangement = Arrangement.spacedBy(12.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
             items(shown, key = { it.uri }) { item ->
                 BadgedPoster(
                     item = item, sources = sources,
@@ -509,6 +513,8 @@ fun ShowScreen(
     onFilterSave: (String, Int) -> Unit = { _, _ -> }
 ) {
     val context = LocalContext.current
+    val tablet = LocalTabletMode.current
+    val form = LocalWideForm.current
     var filter by remember { mutableIntStateOf(savedFilters[scrollKey] ?: FILTER_ALL) }
     val gridState = rememberLazyGridState(savedScroll[scrollKey]?.first ?: 0, savedScroll[scrollKey]?.second ?: 0)
     DisposableEffect(Unit) {
@@ -561,7 +567,7 @@ fun ShowScreen(
                 Text("添加剧集", maxLines = 1, softWrap = false)
             }
         }
-        LazyVerticalGrid(state = gridState, columns = GridCells.Fixed(3), horizontalArrangement = Arrangement.spacedBy(12.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
+        LazyVerticalGrid(state = gridState, columns = posterGridCells(tablet, form), horizontalArrangement = Arrangement.spacedBy(12.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
             items(shown, key = { it.key }) { show ->
                 BadgedPoster(
                     item = show.rep, sources = sources,

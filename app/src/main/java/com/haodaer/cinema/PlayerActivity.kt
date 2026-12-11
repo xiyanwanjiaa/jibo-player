@@ -98,7 +98,7 @@ import kotlin.math.roundToInt
  * it to derive an average bitrate when the container has none. */
 private data class EpRef(val uri: String, val title: String, val sizeBytes: Long = 0L)
 
-class PlayerActivity : ComponentActivity() {
+class PlayerActivity : ComponentActivity(), ModalHudHost {
     private lateinit var player: ExoPlayer
     private lateinit var playerView: PlayerView
     private lateinit var dsFactory: DataSource.Factory
@@ -342,6 +342,40 @@ class PlayerActivity : ComponentActivity() {
      * built once per core count and updated in place each sample. */
     private var hudCoreCells: List<Triple<TextView, TextView, TextView>> = emptyList()
     private var perfHudOn = false
+
+    // v0.16.6: modal hold (see ModalHudHost) — while any sheet or
+    // dialog floats above this page, the performance HUD stands
+    // down instead of shining through beside the panel; the fps
+    // window is suppressed alongside. Nested sheets nest the count,
+    // and updateHudVisibility honours the hold on every call (the
+    // stats loop calls it every second here), so nothing can sneak
+    // the panel back mid-dialog.
+    private var modalHold = 0
+
+    override fun onModalShown() {
+        modalHold++
+        if (::fpsWindow.isInitialized) {
+            fpsWindow.suppressed = true
+            fpsWindow.applyVisibility()
+        }
+        updateHudVisibility()
+    }
+
+    override fun onModalHidden() {
+        if (modalHold > 0) modalHold--
+        if (modalHold == 0 && ::fpsWindow.isInitialized) {
+            fpsWindow.suppressed = false
+        }
+        updateHudVisibility()
+    }
+
+    /** Pair a dialog built on this page with the modal hold. Only
+     * for dialogs without their own dismiss listener — the info
+     * sheet chains onModalHidden into its own instead. */
+    private fun trackModal(dlg: Dialog) {
+        onModalShown()
+        dlg.setOnDismissListener { onModalHidden() }
+    }
     // v0.16.3: the standalone fps window.
     private lateinit var fpsWindow: FpsFloatWindow
     private var fpsHudOn = false
@@ -2468,6 +2502,9 @@ class PlayerActivity : ComponentActivity() {
             setSpeedIndex(item.itemId)
             true
         }
+        // v0.16.6: the popup menu is a modal window too — HUD holds.
+        popup.setOnDismissListener { onModalHidden() }
+        onModalShown()
         popup.show()
     }
 
@@ -2515,19 +2552,8 @@ class PlayerActivity : ComponentActivity() {
             v
         },
         ChipDef("resize", "比例") {
-            resizeChip = chip("比例 适应") {
-                val next = when (playerView.resizeMode) {
-                    AspectRatioFrameLayout.RESIZE_MODE_FIT -> AspectRatioFrameLayout.RESIZE_MODE_FILL
-                    AspectRatioFrameLayout.RESIZE_MODE_FILL -> AspectRatioFrameLayout.RESIZE_MODE_ZOOM
-                    else -> AspectRatioFrameLayout.RESIZE_MODE_FIT
-                }
-                playerView.resizeMode = next
-                resizeChip.text = "比例 " + when (next) {
-                    AspectRatioFrameLayout.RESIZE_MODE_FILL -> "拉伸"
-                    AspectRatioFrameLayout.RESIZE_MODE_ZOOM -> "裁剪"
-                    else -> "适应"
-                }
-            }
+            // v0.16.6: point-pick, not cycle (see showResizeChooser).
+            resizeChip = chip("比例 适应") { showResizeChooser() }
             resizeChip
         },
         // v0.15.24: manual kernel switch — panel-only (the
@@ -2587,7 +2613,7 @@ class PlayerActivity : ComponentActivity() {
             chip("音轨") {
                 TrackSelectionDialogBuilder(this, "选择音轨", player, C.TRACK_TYPE_AUDIO)
                     .setShowDisableOption(false)
-                    .build()
+                    .build().also { trackModal(it) }
                     .show()
             }
         },
@@ -2946,6 +2972,27 @@ class PlayerActivity : ComponentActivity() {
      * cells. (Was the v0.14 two-column text grid over the
      * customizable second zone.)
      */
+    /** v0.16.6: 「比例」改点开点选（用户亲点）——弹出三档列表、
+     * 当前档打勾，不再点一下轮换一档（轮换看不见全貌，也分不清
+     * 原来在哪档）。档位与记忆口径不动：resizeMode 本页内有效、
+     * 不落盘、进页默认适应。 */
+    private fun showResizeChooser() {
+        val modes = intArrayOf(
+            AspectRatioFrameLayout.RESIZE_MODE_FIT,
+            AspectRatioFrameLayout.RESIZE_MODE_FILL,
+            AspectRatioFrameLayout.RESIZE_MODE_ZOOM
+        )
+        val checked = modes.indexOf(playerView.resizeMode).coerceAtLeast(0)
+        PlayerDialogs.showChoice(
+            this, "画面比例", listOf("适应", "拉伸", "裁剪"), checked
+        ) { which ->
+            playerView.resizeMode = modes[which]
+            if (::resizeChip.isInitialized) {
+                resizeChip.text = "比例 " + (chipStateText("resize") ?: "适应")
+            }
+        }
+    }
+
     private fun showMorePanel() {
         val byKey = chipDefs().associateBy { it.key }
         val grid = GridLayout(this)
@@ -3016,6 +3063,7 @@ class PlayerActivity : ComponentActivity() {
             minOf((resources.displayMetrics.widthPixels * 0.88f).toInt(), dp(560)),
             ViewGroup.LayoutParams.WRAP_CONTENT
         )
+        trackModal(dlg)
         dlg.show()
     }
 
@@ -3043,13 +3091,10 @@ class PlayerActivity : ComponentActivity() {
             true
         }
         "resize" -> {
-            playerView.resizeMode = when (playerView.resizeMode) {
-                AspectRatioFrameLayout.RESIZE_MODE_FIT -> AspectRatioFrameLayout.RESIZE_MODE_FILL
-                AspectRatioFrameLayout.RESIZE_MODE_FILL -> AspectRatioFrameLayout.RESIZE_MODE_ZOOM
-                else -> AspectRatioFrameLayout.RESIZE_MODE_FIT
-            }
-            if (::resizeChip.isInitialized) resizeChip.text = "比例 " + (chipStateText("resize") ?: "适应")
-            false
+            // v0.16.6: point-pick, not cycle (see showResizeChooser);
+            // the panel closes, the chooser opens over it.
+            showResizeChooser()
+            true
         }
         "kernel" -> {
             showKernelPicker()
@@ -3103,7 +3148,7 @@ class PlayerActivity : ComponentActivity() {
             if (::player.isInitialized) {
                 TrackSelectionDialogBuilder(this, "选择音轨", player, C.TRACK_TYPE_AUDIO)
                     .setShowDisableOption(false)
-                    .build()
+                    .build().also { trackModal(it) }
                     .show()
             }
             true
@@ -3989,7 +4034,7 @@ class PlayerActivity : ComponentActivity() {
             when (which) {
                 0 -> TrackSelectionDialogBuilder(this, "选择字幕", player, C.TRACK_TYPE_TEXT)
                     .setShowDisableOption(true)
-                    .build()
+                    .build().also { trackModal(it) }
                     .show()
                 1 -> showOnlineSubSearch()
                 2 -> reprobeSubtitles()
@@ -4034,13 +4079,16 @@ class PlayerActivity : ComponentActivity() {
             .create()
             .apply {
                 // v0.15.26: sheet colour joins the family (see MPV).
+                // v0.16.6: the modal hold rides along too.
                 setOnShowListener {
+                    onModalShown()
                     window?.setBackgroundDrawable(GradientDrawable().apply {
                         shape = GradientDrawable.RECTANGLE
                         cornerRadius = dp(16).toFloat()
                         setColor(0xF21B1E24.toInt())
                     })
                 }
+                setOnDismissListener { onModalHidden() }
             }
 
     private fun showOnlineSubSearch() {
@@ -4220,7 +4268,9 @@ class PlayerActivity : ComponentActivity() {
             if (infoTextView === tv) infoTextView = null
             if (infoCoreBox === coreBox) infoCoreBox = null
             if (infoTextViewBottom === tvBottom) infoTextViewBottom = null
+            onModalHidden()
         }
+        onModalShown()
         dlg.show()
     }
 
@@ -4970,8 +5020,15 @@ class PlayerActivity : ComponentActivity() {
                     val maxY = (playerView.height - dp(14) - v.height).coerceAtLeast(0).toFloat()
                     v.translationX = (startTX + e.rawX - downRawX)
                         .coerceIn(-dp(14).toFloat(), maxX)
-                    v.translationY = (startTY + e.rawY - downRawY)
-                        .coerceIn(-dp(14).toFloat(), maxY)
+                    // v0.16.6: same top-bar clearance floor as
+                    // updateHudVisibility — a drag may not park the
+                    // panel over the title/status lines.
+                    // v0.16.8: clampHudY, not coerceIn — maxY can
+                    // dip below the 62dp floor mid-layout (empty
+                    // range crash, field report 2026-12-10).
+                    v.translationY = clampHudY(
+                        startTY + e.rawY - downRawY, dp(62).toFloat(), maxY
+                    )
                     true
                 }
                 android.view.MotionEvent.ACTION_UP, android.view.MotionEvent.ACTION_CANCEL -> {
@@ -4989,6 +5046,11 @@ class PlayerActivity : ComponentActivity() {
             hudBox.visibility = View.GONE
             return
         }
+        // v0.16.6: a modal sheet is up — the HUD stays down.
+        if (modalHold > 0) {
+            hudBox.visibility = View.GONE
+            return
+        }
         // A position restored from Prefs can fall off-screen after a
         // rotation (portrait <-> landscape bounds differ) — clamp it
         // back into view (the stats loop calls this every second).
@@ -4996,7 +5058,14 @@ class PlayerActivity : ComponentActivity() {
             val maxX = (playerView.width - dp(14) - hudBox.width).coerceAtLeast(0).toFloat()
             val maxY = (playerView.height - dp(14) - hudBox.height).coerceAtLeast(0).toFloat()
             hudBox.translationX = hudBox.translationX.coerceIn(-dp(14).toFloat(), maxX)
-            hudBox.translationY = hudBox.translationY.coerceIn(-dp(14).toFloat(), maxY)
+            // v0.16.6: top-bar clearance floor — the panel's top edge
+            // (topMargin 14 + translation) may not rise into the
+            // title + status-line zone (~76dp), the overlap the user
+            // screenshotted on 2026-12-10. Applies to positions
+            // restored from Prefs as well as fresh drags.
+            // v0.16.8: clampHudY — coerceIn threw on the empty
+            // range when maxY hit 0 during rotation (field crash).
+            hudBox.translationY = clampHudY(hudBox.translationY, dp(62).toFloat(), maxY)
         }
         if (::fpsWindow.isInitialized) fpsWindow.applyVisibility()
         // v0.14.3: the perf surface is the whole panel now.

@@ -52,6 +52,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.haodaer.cinema.CinemaThemes
+import com.haodaer.cinema.JiboTypography
+import com.haodaer.cinema.wideContentMax
 import com.haodaer.cinema.core.Prefs
 import kotlinx.coroutines.launch
 
@@ -85,7 +87,10 @@ class CastActivity : ComponentActivity() {
         val positionMs = intent.getLongExtra(EXTRA_POSITION, 0L)
         val themeId = Prefs.themeId(this)
         setContent {
-            MaterialTheme(colorScheme = CinemaThemes.byId(themeId).scheme) {
+            MaterialTheme(
+                colorScheme = CinemaThemes.byId(themeId).scheme,
+                typography = JiboTypography
+            ) {
                 Surface(Modifier.fillMaxSize()) {
                     CastScreen(itemUri, title, positionMs) { finish() }
                 }
@@ -117,6 +122,9 @@ private fun CastPicker(
     onClose: () -> Unit
 ) {
     val context = LocalContext.current
+    // v0.16.7: this activity lives outside CinemaRoot's
+    // CompositionLocal, so it reads the tablet pref directly.
+    val tablet = Prefs.tabletMode(context)
     val scope = rememberCoroutineScope()
     val devices = remember { mutableStateListOf<CastDevice>() }
     var searching by remember { mutableStateOf(false) }
@@ -135,7 +143,7 @@ private fun CastPicker(
         searched = true
     }
 
-    Column(Modifier.fillMaxSize().padding(horizontal = 20.dp)) {
+    Column(Modifier.wideContentMax(tablet).padding(horizontal = 20.dp)) {
         Spacer(Modifier.height(12.dp))
         Row(verticalAlignment = Alignment.CenterVertically) {
             IconButton(onClick = onClose) {
@@ -250,6 +258,8 @@ private fun CastPicker(
 @Composable
 private fun CastController(session: CastUiState, onClose: () -> Unit) {
     val context = LocalContext.current
+    // v0.16.7: same direct pref read as CastPicker above.
+    val tablet = Prefs.tabletMode(context)
     var scrubbing by remember { mutableStateOf<Float?>(null) }
     val shownPos = scrubbing ?: session.positionMs.toFloat()
     val statusText = when {
@@ -260,7 +270,7 @@ private fun CastController(session: CastUiState, onClose: () -> Unit) {
         session.transport == "STOPPED" -> "电视端已停止"
         else -> session.transport
     }
-    Column(Modifier.fillMaxSize().padding(horizontal = 20.dp)) {
+    Column(Modifier.wideContentMax(tablet).padding(horizontal = 20.dp)) {
         Spacer(Modifier.height(12.dp))
         Row(verticalAlignment = Alignment.CenterVertically) {
             IconButton(onClick = onClose) {

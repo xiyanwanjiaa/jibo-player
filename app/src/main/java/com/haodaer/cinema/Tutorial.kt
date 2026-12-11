@@ -26,6 +26,10 @@ import androidx.compose.ui.unit.sp
  */
 @Composable
 fun TutorialScreen(onBack: () -> Unit) {
+    // v0.16.7: WideContent — tablet mode caps the column (the
+    // readability scrim then covers the capped column only).
+    val tablet = LocalTabletMode.current
+    val form = LocalWideForm.current
     Column(
         // v0.15.94: readability scrim — this page floats over the
         // wallpaper (unlike 关于/诊断， which sit on the plain
@@ -33,7 +37,7 @@ fun TutorialScreen(onBack: () -> Unit) {
         // wallpapers (field screenshot, 2026-11-07). An 86%
         // background scrim keeps a hint of the wallpaper while
         // every paragraph stays readable on any theme.
-        Modifier.fillMaxSize()
+        Modifier.wideContentMax(tablet, form)
             .background(MaterialTheme.colorScheme.background.copy(alpha = 0.86f))
             .verticalScroll(rememberScrollState())
             .padding(horizontal = 20.dp)
@@ -71,7 +75,7 @@ fun TutorialScreen(onBack: () -> Unit) {
             "手势：左侧上下滑调亮度，右侧上下滑调音量，横滑拖进度，左右双击快退 / 快进，播时长时间按住是 2 倍速。",
             "控制栏的文字芯片横滑可达，Exo 页前四位固定是锁定、性能、耗电、解码（不可移动、不可隐藏；IJK 页无解码档位，前三位固定），其余依次是：速度（九档列表直选）、模式（顺序 / 列表循环 / 单集循环 / 随机）、选集、音轨、字幕、A-B 重复、睡眠定时（含播完当前集）、夜间模式、音效、截图（存进相册「极播」文件夹）、后台播放、画中画、信息。",
             "防误触：长按「锁定」芯片进入真播放锁，手势和按钮全灭；解锁是长按屏幕右侧的角标。选集、自动下一集、跳过片头（在「我的」里设 60 / 90 / 120 秒）都建立在真实播放队列上；每部片的音轨、字幕、倍速会单独记住，下次打开自动套用。",
-            "画面比例在「更多」里点「比例」切换：适应（保比例、带黑边）、拉伸（忽略比例铺满）、裁剪（保比例裁满）三档循环，三个内核都有，点了立刻生效，不用重开播放。"
+            "画面比例在「更多」里点「比例」选：点开是三档列表——适应（保比例、带黑边）、拉伸（忽略比例铺满）、裁剪（保比例裁满），当前档打勾，点哪档用哪档，三个内核都有，点了立刻生效，不用重开播放。"
         )
         TutorialSection(
             "四、解码四档与内核怎么选",
@@ -112,7 +116,7 @@ fun TutorialScreen(onBack: () -> Unit) {
         TutorialSection(
             "十、壁纸与主题",
             "「我的 → 自定义壁纸」从文件夹里选一张图铺满主界面（播放页不动），自动压一层罩保证文字可读，随时可换可清。",
-            "主题有 7 套，每套连背景基调一起换：小极·原色（青绿）、小极·天蓝、小极·金黄、小极·正红、小极·粉红、小极·银白（浅色）、小极·纯黑——每套都是小极换上对应颜色的风衣、鞋子与发尾渐变。图片缓存上限也在「我的」里可调，默认 500MB 很宽裕。",
+            "主题有 7 套，每套连背景基调一起换：小极·原色（绿）、小极·天蓝（蓝）、小极·金黄（金）、小极·正红（红）、小极·粉红（粉）、小极·银白（浅色）、小极·纯黑（纯黑）。图片缓存上限也在「我的」里可调，默认 500MB 很宽裕。",
             "打开影片时居中转圈的是 Q 版小极（底下那行字是「小极加载中」），她身上的颜色跟你当前主题走：选了天蓝主题，转圈的就是天蓝那版小极，七套主题各有一版。"
         )
         TutorialSection(

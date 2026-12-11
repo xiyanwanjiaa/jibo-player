@@ -28,9 +28,44 @@ import android.widget.TextView
  * picking a row dismisses first, then runs the callback; dialogs stay
  * cancelable.
  */
+/**
+ * v0.16.6: implemented by the three player pages. While any modal
+ * sheet floats above the player, the page holds its performance
+ * HUD (and fps window) down — the windows used to shine through
+ * beside the sheet (user field report, 2026-12-10). PlayerDialogs
+ * reports every show/dismiss to the host; pages also report their
+ * own hand-built dialogs through the same pair.
+ */
+/**
+ * v0.16.8: HUD Y clamp that cannot throw. coerceIn(min, max)
+ * raises IllegalArgumentException on an EMPTY range, and the
+ * v0.16.6 top-bar floor (min = 62dp) can exceed the computed max
+ * while a layout is unsettled (rotation / first frame, where max
+ * comes out 0) — that crashed updateHudVisibility in the field
+ * on 2026-12-10 ("Cannot coerce value to an empty range: maximum
+ * 0.0 is less than minimum 201.0"). An empty range parks the
+ * panel AT the floor; the next settled pass re-clamps properly.
+ */
+internal fun clampHudY(value: Float, floor: Float, max: Float): Float =
+    if (max >= floor) value.coerceIn(floor, max) else floor
+
+interface ModalHudHost {
+    fun onModalShown()
+    fun onModalHidden()
+}
+
 object PlayerDialogs {
 
     private const val PANEL = 0xF21B1E24.toInt()
+
+    /** v0.16.6: pair a dialog with the host page's modal hold —
+     * shown now, released on dismiss (any path: pick, button,
+     * back, outside touch). Nested sheets nest the count. */
+    private fun trackModal(a: Activity, dlg: Dialog) {
+        val host = a as? ModalHudHost ?: return
+        host.onModalShown()
+        dlg.setOnDismissListener { host.onModalHidden() }
+    }
     private const val TEXT = 0xFFF2F4F8.toInt()
     private const val SUB = 0xFFB9C0CC.toInt()
 
@@ -100,7 +135,7 @@ object PlayerDialogs {
                         val on = pos == checked
                         tv.setTextColor(if (on) Color.WHITE else TEXT)
                         if (on) tv.setTypeface(tv.typeface, Typeface.BOLD)
-                        else tv.setTypeface(Typeface.DEFAULT)
+                        else tv.setTypeface(tv.typeface, Typeface.NORMAL)
                         tv.background = GradientDrawable().apply {
                             shape = GradientDrawable.RECTANGLE
                             cornerRadius = dp(a, 10).toFloat()
@@ -143,7 +178,7 @@ object PlayerDialogs {
                         val on = pos == checked
                         tv.setTextColor(if (on) acc else TEXT)
                         if (on) tv.setTypeface(tv.typeface, Typeface.BOLD)
-                        else tv.setTypeface(Typeface.DEFAULT)
+                        else tv.setTypeface(tv.typeface, Typeface.NORMAL)
                         tv.background = if (on) GradientDrawable().apply {
                             shape = GradientDrawable.RECTANGLE
                             cornerRadius = dp(a, 10).toFloat()
@@ -165,6 +200,7 @@ object PlayerDialogs {
                 if (checked in items.indices) list.setSelection(checked)
             }
         }
+        trackModal(a, dlg)
         dlg.show()
     }
 
@@ -217,6 +253,7 @@ object PlayerDialogs {
             setOnClickListener { dlg.dismiss() }
         })
         root.addView(row)
+        trackModal(a, dlg)
         dlg.show()
         // v0.15.32: tall panels could open scrolled partway down (a
         // focusable child pulled the ScrollView); pin to the top.
@@ -266,6 +303,7 @@ object PlayerDialogs {
             }
             root.addView(row)
         }
+        trackModal(a, dlg)
         dlg.show()
     }
 }

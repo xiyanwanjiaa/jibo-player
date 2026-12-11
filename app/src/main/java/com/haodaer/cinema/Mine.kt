@@ -77,6 +77,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
@@ -1364,6 +1365,128 @@ private fun MineImageCapSection(onAfterEnforce: () -> Unit) {
     Spacer(Modifier.height(24.dp))
 }
 
+/** v0.16.7 SettingsPane rail: the settings categories on the
+ * left of the tablet settings page, with the 平板模式 switch
+ * pinned at the foot — it stays reachable from every category
+ * (it is also the way OUT of tablet mode). */
+@Composable
+private fun SettingsPaneNav(
+    categories: List<String>,
+    selected: Int,
+    onSelect: (Int) -> Unit,
+    tabletMode: Boolean,
+    onTabletModeChange: (Boolean) -> Unit,
+    // v0.16.8: the rail width is the wide form's function
+    // (FULL 208 / COMPACT 156 — see WideLayout.settingsNavWidth).
+    width: Dp
+) {
+    Column(
+        Modifier.width(width).fillMaxHeight()
+            .background(MaterialTheme.colorScheme.surface)
+            .padding(horizontal = 12.dp, vertical = 16.dp)
+    ) {
+        Text("设置分类", color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 12.sp)
+        Spacer(Modifier.height(10.dp))
+        categories.forEachIndexed { i, name ->
+            Row(
+                Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp))
+                    .background(
+                        if (selected == i) MaterialTheme.colorScheme.primary.copy(alpha = 0.16f)
+                        else Color.Transparent
+                    )
+                    .clickable { onSelect(i) }
+                    .padding(horizontal = 12.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    name,
+                    color = if (selected == i) MaterialTheme.colorScheme.primary
+                    else MaterialTheme.colorScheme.onSurface,
+                    fontSize = 15.sp,
+                    fontWeight = if (selected == i) FontWeight.Bold else FontWeight.Normal
+                )
+            }
+            Spacer(Modifier.height(4.dp))
+        }
+        Spacer(Modifier.weight(1f))
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                "平板模式", color = MaterialTheme.colorScheme.onSurface,
+                fontSize = 14.sp, modifier = Modifier.weight(1f)
+            )
+            Switch(
+                checked = tabletMode,
+                onCheckedChange = onTabletModeChange,
+                colors = SwitchDefaults.colors(
+                    checkedThumbColor = MaterialTheme.colorScheme.onPrimary,
+                    checkedTrackColor = MaterialTheme.colorScheme.primary
+                )
+            )
+        }
+    }
+}
+
+/** v0.16.8: STACKED wide form settings nav — the category rail
+ * turned sideways: a horizontal chip strip above the list, so
+ * tablet mode on a portrait phone still gets formed category
+ * navigation instead of a squeezed side rail. The 平板模式
+ * switch rides at the strip's end — still reachable from every
+ * category, still the way OUT of tablet mode. */
+@Composable
+private fun SettingsCategoryStrip(
+    categories: List<String>,
+    selected: Int,
+    onSelect: (Int) -> Unit,
+    tabletMode: Boolean,
+    onTabletModeChange: (Boolean) -> Unit
+) {
+    LazyRow(
+        Modifier.fillMaxWidth()
+            .background(MaterialTheme.colorScheme.surface)
+            .padding(horizontal = 12.dp, vertical = 8.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        items(categories.size) { i ->
+            val on = selected == i
+            Box(
+                Modifier.clip(RoundedCornerShape(999.dp))
+                    .background(
+                        if (on) MaterialTheme.colorScheme.primary.copy(alpha = 0.16f)
+                        else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.06f)
+                    )
+                    .clickable { onSelect(i) }
+                    .padding(horizontal = 14.dp, vertical = 8.dp)
+            ) {
+                Text(
+                    categories[i],
+                    color = if (on) MaterialTheme.colorScheme.primary
+                    else MaterialTheme.colorScheme.onSurface,
+                    fontSize = 14.sp,
+                    fontWeight = if (on) FontWeight.Bold else FontWeight.Normal
+                )
+            }
+        }
+        item {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    "平板模式", color = MaterialTheme.colorScheme.onSurface,
+                    fontSize = 13.sp
+                )
+                Spacer(Modifier.width(4.dp))
+                Switch(
+                    checked = tabletMode,
+                    onCheckedChange = onTabletModeChange,
+                    colors = SwitchDefaults.colors(
+                        checkedThumbColor = MaterialTheme.colorScheme.onPrimary,
+                        checkedTrackColor = MaterialTheme.colorScheme.primary
+                    )
+                )
+            }
+        }
+    }
+}
+
 @Composable
 fun MineScreen(
     sources: List<MediaSource>,
@@ -1373,6 +1496,11 @@ fun MineScreen(
     // itself is synthetic and never appears in `sources`).
     deviceEnabled: Boolean = true,
     onToggleDevice: (Boolean) -> Unit = {},
+    // v0.16.7: tablet mode — owned by the shell (CinemaRoot); this
+    // page hosts the switch and, in tablet mode, re-lays itself
+    // out as the SettingsPane (category rail + filtered list).
+    tabletMode: Boolean = false,
+    onTabletModeChange: (Boolean) -> Unit = {},
     onAddLocal: () -> Unit,
     onAddSmb: () -> Unit,
     onAddDav: () -> Unit,
@@ -1544,7 +1672,23 @@ fun MineScreen(
         hostActivity?.lifecycle?.addObserver(observer)
         onDispose { hostActivity?.lifecycle?.removeObserver(observer) }
     }
-    LazyColumn(Modifier.fillMaxSize().padding(horizontal = 20.dp)) {
+    // v0.16.7: tablet settings pane — the selected category
+    // (tablet mode only; phone mode ignores it and renders every
+    // section in the historical order). Declared AFTER all
+    // pre-existing state on this page: additions only, nothing
+    // reordered.
+    var settingsCategory by remember { mutableIntStateOf(0) }
+    val settingsCategories = listOf("媒体源", "外观", "播放", "极帧", "片库与工具", "记录与关于")
+
+    // v0.16.7: the section list as ONE local composable, so the
+    // page mounts it two ways: full-width (phone) or beside the
+    // category rail (tablet SettingsPane). The category guards
+    // inside only filter in tablet mode — phone mode renders
+    // every item in the original order, unchanged.
+    @Composable
+    fun MineList(modifier: Modifier) {
+    LazyColumn(modifier.padding(horizontal = 20.dp)) {
+        if (!tabletMode || settingsCategory == 0) {
         item {
             Spacer(Modifier.height(20.dp))
             Text("我的", color = MaterialTheme.colorScheme.onSurface, fontSize = 24.sp, fontWeight = FontWeight.Bold)
@@ -1696,6 +1840,10 @@ fun MineScreen(
                 Spacer(Modifier.width(8.dp))
                 Text("浏览本地网络（自动发现 SMB 设备）", maxLines = 1, softWrap = false)
             }
+        }
+        }
+        if (!tabletMode || settingsCategory == 1) {
+        item {
             MineThemeSection(
                 themeId = themeId,
                 onThemePicked = { themeId = it; onThemeSelected(it) },
@@ -1714,6 +1862,32 @@ fun MineScreen(
                     onWallpaperChanged()
                 }
             )
+            // v0.16.7: the tablet-mode switch itself — in the
+            // list here; in tablet mode it is ALSO pinned at the
+            // settings rail's foot, so it stays reachable from
+            // every category (it is the way out of tablet mode).
+            Row(
+                Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(MaterialTheme.colorScheme.surface).padding(16.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(Modifier.weight(1f)) {
+                    Text("平板模式", color = MaterialTheme.colorScheme.onSurface, fontSize = 15.sp)
+                    Text(
+                        "开启后整个应用切到宽屏布局：海报墙加密、详情与设置双栏、左侧导航栏",
+                        color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 12.sp
+                    )
+                }
+                Switch(
+                    checked = tabletMode,
+                    onCheckedChange = onTabletModeChange,
+                    colors = SwitchDefaults.colors(checkedThumbColor = MaterialTheme.colorScheme.onPrimary, checkedTrackColor = MaterialTheme.colorScheme.primary)
+                )
+            }
+            Spacer(Modifier.height(10.dp))
+        }
+        }
+        if (!tabletMode || settingsCategory == 2) {
+        item {
             MinePlaybackBasicsSection(
                 landscape = landscape,
                 onLandscape = { landscape = it; Prefs.setPlayerLandscape(context, it) },
@@ -1730,6 +1904,10 @@ fun MineScreen(
                 kernel = kernel,
                 onKernel = { kernel = it; Prefs.setKernel(context, it) }
             )
+        }
+        }
+        if (!tabletMode || settingsCategory == 3) {
+        item {
             // v0.15.92: 「极帧」 fold — the MPV picture system
             // （超分/臻彩/补帧/GPU 调度） is one interlocking group
             // (mutual exclusion + one arbiter), so it folds as one.
@@ -1773,7 +1951,7 @@ fun MineScreen(
                 onSurfaceVariant = Color(0xFF4D4D4D),
                 surfaceVariant = Color(0xFFE9E4DE)
             )
-            MaterialTheme(colorScheme = jizhenScheme) {
+            MaterialTheme(colorScheme = jizhenScheme, typography = JiboTypography) {
             MineMpvSection(
                 superRes = superResPref, srMode = srModePref,
                 onSrModePicked = { mode ->
@@ -1847,6 +2025,10 @@ fun MineScreen(
             }
                 }
             }
+        }
+        }
+        if (!tabletMode || settingsCategory == 2) {
+        item {
             MineSwitchRowsSection(
                 pip = pipOn, onPipChange = { pipOn = it; Prefs.setPipEnabled(context, it) },
                 autoPip = autoPipOn, onAutoPipChange = { autoPipOn = it; Prefs.setAutoPipEnabled(context, it) },
@@ -1862,6 +2044,10 @@ fun MineScreen(
                 },
                 rootProbeState = rootProbeState, rootBatchDiag = rootBatchDiag, rootProbeDenied = rootProbeDenied
             )
+        }
+        }
+        if (!tabletMode || settingsCategory == 4) {
+        item {
             MineLibrarySection(
                 skipIntro = skipIntro,
                 onSkipIntro = { sec -> skipIntro = sec; Prefs.setSkipIntroSeconds(context, sec) },
@@ -1895,6 +2081,10 @@ fun MineScreen(
             MineCacheSection(cacheTick = cacheTick, onBumpTick = { cacheTick++ })
             MineBackupSection()
             MineImageCapSection(onAfterEnforce = { cacheTick++ })
+        }
+        }
+        if (!tabletMode || settingsCategory == 5) {
+        item {
             // v0.14: About entry (app-details style).
             Row(
                 Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp))
@@ -2012,6 +2202,45 @@ fun MineScreen(
                     Spacer(Modifier.height(10.dp))
                 }
             }
+        }
+        }
+    }
+    }
+
+    // v0.16.8: the settings shell follows THIS page's measured
+    // width (BoxWithConstraints — the shell rail outside is
+    // already subtracted). Phone mode: the historical full
+    // list, untouched. Tablet STACKED: chip strip + single
+    // column. COMPACT/FULL: SettingsPane with the form's rail
+    // width. The category guards inside MineList key off
+    // settingsCategory in every tablet form alike.
+    BoxWithConstraints(Modifier.fillMaxSize()) {
+        val form = wideForm(tabletMode, maxWidth.value.toInt())
+        when {
+            !tabletMode -> MineList(Modifier.fillMaxSize())
+            form == WideForm.STACKED -> Column(Modifier.fillMaxSize()) {
+                SettingsCategoryStrip(
+                    categories = settingsCategories,
+                    selected = settingsCategory,
+                    onSelect = { settingsCategory = it },
+                    tabletMode = tabletMode,
+                    onTabletModeChange = onTabletModeChange
+                )
+                MineList(Modifier.weight(1f).fillMaxWidth())
+            }
+            else -> SettingsPane(
+                nav = {
+                    SettingsPaneNav(
+                        categories = settingsCategories,
+                        selected = settingsCategory,
+                        onSelect = { settingsCategory = it },
+                        tabletMode = tabletMode,
+                        onTabletModeChange = onTabletModeChange,
+                        width = settingsNavWidth(form)
+                    )
+                },
+                content = { MineList(Modifier.fillMaxSize()) }
+            )
         }
     }
 

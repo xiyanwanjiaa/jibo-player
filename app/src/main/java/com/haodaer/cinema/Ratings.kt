@@ -150,6 +150,8 @@ fun RatingsScreen(
     savedScroll: Map<String, Pair<Int, Int>> = emptyMap(),
     onScrollSave: (String, Pair<Int, Int>) -> Unit = { _, _ -> },
 ) {
+    val tablet = LocalTabletMode.current
+    val form = LocalWideForm.current
     val gridState = rememberLazyGridState(savedScroll[scrollKey]?.first ?: 0, savedScroll[scrollKey]?.second ?: 0)
     androidx.compose.runtime.DisposableEffect(Unit) {
         onDispose { onScrollSave(scrollKey, gridState.firstVisibleItemIndex to gridState.firstVisibleItemScrollOffset) }
@@ -216,7 +218,7 @@ fun RatingsScreen(
             )
             else -> LazyVerticalGrid(
                 state = gridState,
-                columns = GridCells.Fixed(3),
+                columns = posterGridCells(tablet, form),
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
                 verticalArrangement = Arrangement.spacedBy(16.dp),
                 modifier = Modifier.fillMaxSize()
@@ -251,6 +253,8 @@ fun HaoScreen(
     savedScroll: Map<String, Pair<Int, Int>> = emptyMap(),
     onScrollSave: (String, Pair<Int, Int>) -> Unit = { _, _ -> },
 ) {
+    val tablet = LocalTabletMode.current
+    val form = LocalWideForm.current
     val gridState = rememberLazyGridState(savedScroll[scrollKey]?.first ?: 0, savedScroll[scrollKey]?.second ?: 0)
     androidx.compose.runtime.DisposableEffect(Unit) {
         onDispose { onScrollSave(scrollKey, gridState.firstVisibleItemIndex to gridState.firstVisibleItemScrollOffset) }
@@ -288,7 +292,7 @@ fun HaoScreen(
             )
             else -> LazyVerticalGrid(
                 state = gridState,
-                columns = GridCells.Fixed(3),
+                columns = posterGridCells(tablet, form),
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
                 verticalArrangement = Arrangement.spacedBy(16.dp),
                 modifier = Modifier.fillMaxSize()

@@ -2,10 +2,51 @@ package com.haodaer.cinema
 import com.haodaer.cinema.core.Prefs
 
 import androidx.compose.material3.ColorScheme
+import androidx.compose.material3.Typography
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.text.font.Font
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+
+/**
+ * v0.16.6: the family's one typeface — HarmonyOS Sans SC, the same
+ * face 极清 ships (user call: 字体跟极清统一）. Static instances
+ * (Regular / Medium / Bold) of Huawei's official variable font,
+ * subset to GB2312-complete plus common-extension ideographs, live
+ * in res/font; the View side picks the same family up from
+ * Theme.Cinema's android:fontFamily, so Compose and the code-built
+ * player pages render in one face. SemiBold rides the Medium file
+ * (no separate 600 instance is bundled).
+ */
+val JiboFontFamily = FontFamily(
+    Font(R.font.harmonyos_sans_sc_regular, FontWeight.Normal),
+    Font(R.font.harmonyos_sans_sc_medium, FontWeight.Medium),
+    Font(R.font.harmonyos_sans_sc_medium, FontWeight.SemiBold),
+    Font(R.font.harmonyos_sans_sc_bold, FontWeight.Bold)
+)
+
+val JiboTypography: Typography = Typography().let { base ->
+    Typography(
+        displayLarge = base.displayLarge.copy(fontFamily = JiboFontFamily),
+        displayMedium = base.displayMedium.copy(fontFamily = JiboFontFamily),
+        displaySmall = base.displaySmall.copy(fontFamily = JiboFontFamily),
+        headlineLarge = base.headlineLarge.copy(fontFamily = JiboFontFamily),
+        headlineMedium = base.headlineMedium.copy(fontFamily = JiboFontFamily),
+        headlineSmall = base.headlineSmall.copy(fontFamily = JiboFontFamily),
+        titleLarge = base.titleLarge.copy(fontFamily = JiboFontFamily),
+        titleMedium = base.titleMedium.copy(fontFamily = JiboFontFamily),
+        titleSmall = base.titleSmall.copy(fontFamily = JiboFontFamily),
+        bodyLarge = base.bodyLarge.copy(fontFamily = JiboFontFamily),
+        bodyMedium = base.bodyMedium.copy(fontFamily = JiboFontFamily),
+        bodySmall = base.bodySmall.copy(fontFamily = JiboFontFamily),
+        labelLarge = base.labelLarge.copy(fontFamily = JiboFontFamily),
+        labelMedium = base.labelMedium.copy(fontFamily = JiboFontFamily),
+        labelSmall = base.labelSmall.copy(fontFamily = JiboFontFamily)
+    )
+}
 
 /**
  * UI themes. Seven full Material3 ColorSchemes — the 「小极」 mascot

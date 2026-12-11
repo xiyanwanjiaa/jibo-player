@@ -509,6 +509,9 @@ fun DetailScreen(
     onKindChanged: () -> Unit = {}
 ) {
     val context = LocalContext.current
+    // v0.16.7: tablet mode (shell-provided; see WideLayout.kt).
+    val tablet = LocalTabletMode.current
+    val form = LocalWideForm.current
     val isShow = target is DetailTarget.Show
     val showEps: List<VideoItem> = if (target is DetailTarget.Show) {
         items.filter {
@@ -719,10 +722,15 @@ fun DetailScreen(
         if (bgFile != null) {
             Crossfade(targetState = bgFile, animationSpec = tween(400), label = "detailBg") { f ->
                 AsyncImage(
-                    model = ImageRequest.Builder(context).data(f).size(240, 360).build(),
+                    // v0.16.7: tablet mode upgrades the backdrop to
+                    // the high-res, lightly-blurred grade (the TV
+                    // build's full-screen backdrop starts here);
+                    // phone keeps the 240px downsample + heavy blur.
+                    model = ImageRequest.Builder(context).data(f)
+                        .size(if (tablet) 1600 else 240, if (tablet) 900 else 360).build(),
                     contentDescription = null,
                     contentScale = ContentScale.Crop,
-                    modifier = Modifier.fillMaxSize().blur(30.dp)
+                    modifier = Modifier.fillMaxSize().blur(if (tablet) 8.dp else 30.dp)
                 )
             }
             Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.38f)))
@@ -754,9 +762,27 @@ fun DetailScreen(
             is DetailTarget.Show -> ItemState.showKey(target.sourceId, target.showName)
         }
         val isFav = favKey in favorites
+        // v0.16.7: poster width on this page — 112.dp on the phone
+        // layout (the historical value), larger in the DetailPane
+        // rail. v0.16.8: the wide value follows the form — the
+        // STACKED single column (tablet mode on a portrait phone)
+        // takes a middle size, the dual-pane forms the full one.
+        val posterWidth = when {
+            !tablet -> 112.dp
+            form == WideForm.STACKED -> 132.dp
+            else -> 168.dp
+        }
 
-        LazyColumn(Modifier.fillMaxSize()) {
-            item {
+        // v0.16.7: the detail page's two content halves as local
+        // composables — head (poster / title / actions / play /
+        // kind) and body (synopsis / cast / tech / bookmarks) —
+        // so the phone single column and the tablet DetailPane
+        // mount the SAME blocks in different arrangements.
+        // Layout only: every piece of state stays hoisted
+        // above (v0.12.3 discipline); neither half declares a
+        // remember.
+        @Composable
+        fun DetailHead() {
                 Spacer(Modifier.height(8.dp))
                 Row {
                     // v0.14: frame-group posters crossfade through the
@@ -771,13 +797,13 @@ fun DetailScreen(
                                 model = frameFiles[i],
                                 contentDescription = null,
                                 contentScale = ContentScale.Crop,
-                                modifier = Modifier.width(112.dp).aspectRatio(2f / 3f)
+                                modifier = Modifier.width(posterWidth).aspectRatio(2f / 3f)
                                     .clip(RoundedCornerShape(16.dp))
                             )
                         }
                     } else {
                         key(posterTick) {
-                            PosterImage(rep, sources, Modifier.width(112.dp).aspectRatio(2f / 3f).clip(RoundedCornerShape(16.dp)))
+                            PosterImage(rep, sources, Modifier.width(posterWidth).aspectRatio(2f / 3f).clip(RoundedCornerShape(16.dp)))
                         }
                     }
                     Spacer(Modifier.width(16.dp))
@@ -986,7 +1012,10 @@ fun DetailScreen(
                     }
                 }
                 Spacer(Modifier.height(22.dp))
+        }
 
+        @Composable
+        fun DetailBody() {
                 // ----- 简介 -----
                 // v0.14: one of only two blocks that sit on a near-solid
                 // black panel (alpha 0.72) over the blurred backdrop —
@@ -1091,8 +1120,23 @@ fun DetailScreen(
                     }
                     Spacer(Modifier.height(12.dp))
                 }
-            }
+        }
 
+        // v0.16.8: the pane structure keys off THIS page's own
+        // measured width (BoxWithConstraints — the shell rail is
+        // already subtracted). Tablet mode on a portrait phone
+        // measures STACKED and takes the single column; wider
+        // windows take the DetailPane with a rail width computed
+        // from the measured width. Phone mode always takes the
+        // single column, on the original code path.
+        BoxWithConstraints(Modifier.fillMaxSize()) {
+        val ownForm = wideForm(tablet, maxWidth.value.toInt())
+        if (!tablet || ownForm == WideForm.STACKED) {
+        LazyColumn(Modifier.fillMaxSize()) {
+            item {
+                DetailHead()
+                DetailBody()
+            }
             // ----- episode list (shows) -----
             if (isShow) {
                 item {
@@ -1156,6 +1200,87 @@ fun DetailScreen(
             }
             item { Spacer(Modifier.height(24.dp)) }
         }
+        } else {
+        // v0.16.7: DetailPane — info rail on the left (poster
+        // at posterWidth, title, actions, play state), the
+        // reading + episode column on the right. v0.16.8: the
+        // rail width is detailRailWidth of the measured width.
+        DetailPane(
+            railWidth = detailRailWidth(maxWidth),
+            left = {
+                DetailHead()
+                Spacer(Modifier.height(24.dp))
+            },
+            right = {
+                LazyColumn(Modifier.fillMaxSize()) {
+                    item { DetailBody() }
+            // ----- episode list (shows) -----
+            if (isShow) {
+                item {
+                    SectionTitle("选集")
+                    Spacer(Modifier.height(10.dp))
+                }
+                // v0.12.2: item-based items() with stable keys. The old
+                // count-based form indexed the captured showEps list by
+                // position — the classic Lazy crash shape when a rescan
+                // swaps the dataset while the list is laid out.
+                items(showEps, key = { it.uri }) { ep ->
+                    val epWatched = watchedOf(ep, watchedOv, progressAll)
+                    val p = progressAll[ep.uri]
+                    Row(
+                        Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp))
+                            .background(MaterialTheme.colorScheme.surface)
+                            .combinedClickable(
+                                onClick = { onPlay(ep, showEps, -1L) },
+                                onLongClick = { epRemoveTarget = ep }
+                            )
+                            .padding(horizontal = 16.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            "S${ep.season ?: "-"} E${ep.episode ?: "-"}",
+                            color = MaterialTheme.colorScheme.primary, fontSize = 14.sp, fontWeight = FontWeight.Bold
+                        )
+                        Spacer(Modifier.width(12.dp))
+                        Column(Modifier.weight(1f)) {
+                            Text(ep.title, color = MaterialTheme.colorScheme.onSurface, fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            val sizeSuffix = if (ep.sizeBytes > 0) " · ${PureText.fmtBytes(ep.sizeBytes)}" else ""
+                            if (!epWatched && p != null && p.durationMs > 0 && p.positionMs > 0) {
+                                Text(
+                                    "看到 ${fmtMs(p.positionMs)} / ${fmtMs(p.durationMs)}$sizeSuffix",
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 12.sp
+                                )
+                            } else if (epWatched) {
+                                Text("已看完$sizeSuffix", color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 12.sp)
+                            } else if (sizeSuffix.isNotEmpty()) {
+                                Text(sizeSuffix.trimStart(' ', '·'), color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 12.sp)
+                            }
+                            // v0.12: per-episode rating, right in the row —
+                            // mark the episodes you love and spot them at a
+                            // glance (filled stars). Stored per episode uri.
+                            val epRating = ratingMap[ItemState.key(ep)]?.stars ?: 0
+                            Spacer(Modifier.height(4.dp))
+                            MyStars(epRating, { rateItem(ep, it) }, starSize = 16)
+                        }
+                        IconButton(onClick = {
+                            ItemState.setWatchedOverride(context, ItemState.key(ep), !epWatched)
+                            onMutated()
+                        }) {
+                            Icon(
+                                Icons.Filled.Check, contentDescription = if (epWatched) "取消已看" else "标记已看",
+                                tint = if (epWatched) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f)
+                            )
+                        }
+                    }
+                    Spacer(Modifier.height(8.dp))
+                }
+            }
+                    item { Spacer(Modifier.height(24.dp)) }
+                }
+            }
+        )
+        }
+        }
         }
     }
     // v0.15.74: confirm single-episode removal (long-press a row).
@@ -1203,6 +1328,8 @@ fun SearchScreen(
     onPlay: (VideoItem, List<VideoItem>) -> Unit,
     ratings: Map<String, Int> = emptyMap() // v0.12 poster ★ badges
 ) {
+    val tablet = LocalTabletMode.current
+    val form = LocalWideForm.current
     var query by remember { mutableStateOf("") }
     val focusRequester = remember { FocusRequester() }
     LaunchedEffect(Unit) {
@@ -1233,7 +1360,9 @@ fun SearchScreen(
                 placeholder = { Text("搜索片名 / 剧名（支持原名）") },
                 leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null) },
                 singleLine = true,
-                modifier = Modifier.weight(1f).focusRequester(focusRequester)
+                modifier = Modifier.weight(1f)
+                    .then(if (tablet) Modifier.widthIn(max = 760.dp) else Modifier)
+                    .focusRequester(focusRequester)
             )
         }
         Spacer(Modifier.height(16.dp))
@@ -1243,7 +1372,7 @@ fun SearchScreen(
             EmptyHint(Icons.Filled.Search, "没找到和「$query」相关的条目。")
         }
         LazyVerticalGrid(
-            columns = GridCells.Fixed(3),
+            columns = posterGridCells(tablet, form),
             horizontalArrangement = Arrangement.spacedBy(12.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp),
             modifier = Modifier.fillMaxSize()

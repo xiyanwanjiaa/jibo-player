@@ -41,6 +41,11 @@ class FpsFloatWindow(
     var on: Boolean = Prefs.fpsHudOn(activity)
         private set
 
+    /** v0.16.6: modal hold — while a panel/dialog floats above the
+     * player page, the host suppresses this window too (same rule
+     * as the performance HUD); applyVisibility and tick honour it. */
+    var suppressed: Boolean = false
+
     private fun dp(v: Int): Int =
         (v * activity.resources.displayMetrics.density).toInt()
 
@@ -95,13 +100,18 @@ class FpsFloatWindow(
 
     fun applyVisibility() {
         box.visibility =
-            if (on && !activity.isInPictureInPictureMode) View.VISIBLE else View.GONE
+            if (on && !suppressed && !activity.isInPictureInPictureMode)
+                View.VISIBLE else View.GONE
     }
 
     /** One sampler beat: re-clamp into the root (rotation can strand
      * a restored position off-screen) and repaint the value. */
     fun tick() {
         if (!on) return
+        if (suppressed) {
+            box.visibility = View.GONE
+            return
+        }
         if (activity.isInPictureInPictureMode) {
             box.visibility = View.GONE
             return

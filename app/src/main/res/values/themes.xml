@@ -4,8 +4,13 @@
         <item name="android:windowBackground">#101216</item>
         <item name="android:statusBarColor">#101216</item>
         <item name="android:navigationBarColor">#17191D</item>
+        <!-- v0.16.6: one typeface everywhere — HarmonyOS Sans SC,
+             the same face 极清 uses. Covers every code-built
+             TextView on the View side (player pages included). -->
+        <item name="android:fontFamily">@font/harmonyos_sans_sc</item>
     </style>
     <style name="Theme.Cinema.Player" parent="android:Theme.Material.NoActionBar.Fullscreen">
         <item name="android:windowBackground">#000000</item>
+        <item name="android:fontFamily">@font/harmonyos_sans_sc</item>
     </style>
 </resources>

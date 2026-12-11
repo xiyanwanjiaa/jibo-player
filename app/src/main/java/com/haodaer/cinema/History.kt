@@ -113,7 +113,10 @@ fun HistoryScreen(
     var pendingClearHistory by remember { mutableStateOf(false) }
     LaunchedEffect(Unit) { reload() }
 
-    Column(Modifier.fillMaxSize().padding(horizontal = 20.dp)) {
+    // v0.16.7: WideContent — tablet mode caps the column.
+    val tablet = LocalTabletMode.current
+    val form = LocalWideForm.current
+    Column(Modifier.wideContentMax(tablet, form).padding(horizontal = 20.dp)) {
         Spacer(Modifier.height(16.dp))
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text(

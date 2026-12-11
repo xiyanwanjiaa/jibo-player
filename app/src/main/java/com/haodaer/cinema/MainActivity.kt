@@ -7,7 +7,10 @@ import com.haodaer.cinema.core.DiagLog
 import com.haodaer.cinema.core.CrashLog
 import com.haodaer.cinema.core.GpuBoost
 
+import android.app.Activity
+import android.content.ContextWrapper
 import android.content.Intent
+import android.content.pm.ActivityInfo
 import android.net.Uri
 import android.os.Bundle
 import androidx.activity.ComponentActivity
@@ -64,6 +67,7 @@ import androidx.compose.animation.core.tween
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -76,9 +80,28 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
+/**
+ * v0.16.9: tablet mode unlocks rotation on the main shell.
+ * The manifest keeps portrait as the cold-start default (no
+ * landscape flash before onCreate runs); this runtime request
+ * overrides it — tablet mode on follows the sensor so the wide
+ * layout's landscape forms are actually reachable on a phone,
+ * off stays portrait-locked exactly as before. Applied at
+ * onCreate (cold start), onResume (returning from a landscape
+ * player page re-asserts the shell's own rule), and the moment
+ * the switch flips.
+ */
+internal fun applyTabletOrientation(activity: Activity, tabletMode: Boolean) {
+    activity.requestedOrientation = if (tabletMode)
+        ActivityInfo.SCREEN_ORIENTATION_SENSOR
+    else
+        ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+}
+
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        applyTabletOrientation(this, Prefs.tabletMode(this))
         // v0.12.1: if the previous run died on an uncaught exception, show
         // what it was — a screenshot of this dialog pinpoints the crash site.
         val lastCrash = CrashLog.peek(this)
@@ -92,7 +115,10 @@ class MainActivity : ComponentActivity() {
             // the ColorScheme here re-skins every screen at once.
             var themeId by remember { mutableIntStateOf(Prefs.themeId(this@MainActivity)) }
             var crashReport by remember { mutableStateOf(lastCrash) }
-            MaterialTheme(colorScheme = CinemaThemes.byId(themeId).scheme) {
+            MaterialTheme(
+                colorScheme = CinemaThemes.byId(themeId).scheme,
+                typography = JiboTypography
+            ) {
                 CinemaRoot(onThemeSelected = { id ->
                     themeId = id
                     Prefs.setThemeId(this@MainActivity, id)
@@ -122,6 +148,15 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        // v0.16.9: re-assert the shell's orientation rule when
+        // coming back from a landscape player page — tablet
+        // mode off must land back in portrait, never stick
+        // sideways.
+        applyTabletOrientation(this, Prefs.tabletMode(this))
     }
 }
 
@@ -177,6 +212,126 @@ fun playBench(context: android.content.Context, item: VideoItem, kernel: Int, st
     context.startActivity(i)
 }
 
+/** v0.16.7: the six shell tabs — ONE definition shared by the
+ * bottom bar (phone mode) and the side rail (tablet mode). Each
+ * tab owns a FIXED colour, independent of the theme (v0.14.3). */
+private data class NavTabDef(
+    val label: String,
+    val icon: androidx.compose.ui.graphics.vector.ImageVector,
+    val color: Color
+)
+
+private val JiboNavTabs = listOf(
+    NavTabDef("主页", NavIconHome, Color(0xFF4FC3F7)),
+    NavTabDef("电影", NavIconFilm, Color(0xFFF85A0C)),
+    NavTabDef("剧集", NavIconTv, Color(0xFFB388FF)),
+    NavTabDef("历史", NavIconClock, Color(0xFF4DD0E1)),
+    NavTabDef("评分", NavIconStar, Color(0xFFFFCA28)),
+    NavTabDef("我的", NavIconPerson, Color(0xFFEC407A))
+)
+
+/** v0.16.7: tablet-mode side navigation — the bottom bar's six
+ * tabs stood upright on the left edge. Same fixed per-tab
+ * colours, same selected language as the bar (filled tile +
+ * white icon when selected, tinted tile + dimmed label when
+ * not); the item is a plain clickable column like the bar's
+ * (v0.15.26: no stock indicator pill anywhere in the stack).
+ * v0.16.8: the rail's width and labels follow the wide form —
+ * FULL keeps the labelled 84dp rail, COMPACT narrows to a
+ * 60dp icon-only rail; STACKED never reaches here (top strip). */
+@Composable
+private fun JiboNavRail(form: WideForm, selected: Int, onSelect: (Int) -> Unit) {
+    val labelled = form == WideForm.FULL
+    Column(
+        Modifier.width(navRailWidth(form)).fillMaxHeight()
+            .background(MaterialTheme.colorScheme.surface)
+            .padding(vertical = 12.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        JiboNavTabs.forEachIndexed { idx, t ->
+            val interaction = remember { androidx.compose.foundation.interaction.MutableInteractionSource() }
+            Column(
+                Modifier.width(if (labelled) 68.dp else 48.dp).clip(RoundedCornerShape(12.dp))
+                    .clickable(
+                        interactionSource = interaction,
+                        indication = null
+                    ) { onSelect(idx) }
+                    .padding(vertical = 8.dp),
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                Box(
+                    Modifier.size(width = if (labelled) 46.dp else 40.dp, height = 30.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(if (selected == idx) t.color else t.color.copy(alpha = 0.16f)),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        t.icon, contentDescription = t.label,
+                        tint = if (selected == idx) Color.White else t.color,
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
+                if (labelled) {
+                    Spacer(Modifier.height(3.dp))
+                    Text(
+                        t.label,
+                        color = if (selected == idx) t.color else t.color.copy(alpha = 0.55f),
+                        fontSize = 12.sp
+                    )
+                }
+            }
+        }
+    }
+}
+
+/** v0.16.8: STACKED wide form navigation — the same six tabs as
+ * a horizontal strip across the top (the rail turned sideways).
+ * This is what tablet mode looks like on a portrait phone: a
+ * formed top nav, never a squeezed side rail. Same fixed
+ * colours and selected language as bar and rail. */
+@Composable
+private fun JiboNavTopBar(selected: Int, onSelect: (Int) -> Unit) {
+    Row(
+        Modifier.fillMaxWidth()
+            .background(MaterialTheme.colorScheme.surface)
+            .padding(horizontal = 8.dp, vertical = 6.dp),
+        horizontalArrangement = Arrangement.spacedBy(4.dp)
+    ) {
+        JiboNavTabs.forEachIndexed { idx, t ->
+            val interaction = remember { androidx.compose.foundation.interaction.MutableInteractionSource() }
+            Column(
+                Modifier.weight(1f).clip(RoundedCornerShape(10.dp))
+                    .clickable(
+                        interactionSource = interaction,
+                        indication = null
+                    ) { onSelect(idx) }
+                    .padding(vertical = 4.dp),
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                Box(
+                    Modifier.size(width = 40.dp, height = 26.dp)
+                        .clip(RoundedCornerShape(9.dp))
+                        .background(if (selected == idx) t.color else t.color.copy(alpha = 0.16f)),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        t.icon, contentDescription = t.label,
+                        tint = if (selected == idx) Color.White else t.color,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+                Spacer(Modifier.height(2.dp))
+                Text(
+                    t.label,
+                    color = if (selected == idx) t.color else t.color.copy(alpha = 0.55f),
+                    fontSize = 11.sp
+                )
+            }
+        }
+    }
+}
+
 private val YEAR_RE = Regex("(19|20)\\d{2}")
 fun yearOf(title: String): String? = YEAR_RE.find(title)?.value
 
@@ -212,6 +367,17 @@ fun CinemaRoot(onThemeSelected: (Int) -> Unit) {
     // every consumer below (scan, shelves, detail, prefetch)
     // reads allSources.
     var deviceEnabled by remember { mutableStateOf(Prefs.deviceSourceEnabled(context)) }
+    // v0.16.7: tablet mode (manual switch, Prefs-persisted). The
+    // shell re-lays-out the moment it flips: bottom bar <-> side
+    // rail here, and every screen reads the flag via
+    // LocalTabletMode. Off = the historical phone layout.
+    var tabletMode by remember { mutableStateOf(Prefs.tabletMode(context)) }
+    // v0.16.8: the wide layout's structural form, derived from
+    // the CURRENT window width (configuration is Compose state —
+    // a rotation recomposes and the form follows immediately).
+    // One layout stretching with width, not three skins; the
+    // form only flips structure (see WideLayout.kt).
+    val wideForm = wideForm(tabletMode, LocalConfiguration.current.screenWidthDp)
     val allSources = if (deviceEnabled) listOf(Sources.deviceSource()) + sources else sources
     var items by remember { mutableStateOf<List<VideoItem>>(emptyList()) }
     // v0.14.4: probed durations (DurationCache) for the 时长 sort.
@@ -522,25 +688,51 @@ fun CinemaRoot(onThemeSelected: (Int) -> Unit) {
         }
     }
 
+    // v0.16.7: one tab-select action shared by the bottom bar and
+    // the tablet rail. v0.14.1: a tab tap is the universal escape —
+    // it clears EVERY full-screen state the content `when` ranks
+    // above the tabs.
+    fun selectTab(idx: Int) {
+        tab = idx
+        detail = null
+        searchOpen = false
+        aboutOpen = false
+        haoOpen = false
+        diagOpen = false
+        // v0.16.5: tutorialOpen was missing from this list — with
+        // the tutorial open, tab taps set `tab` but the content
+        // `when` still ranked the tutorial branch first, so every
+        // tap looked dead (field report).
+        tutorialOpen = false
+        browseSource = null
+        showBrowser = false
+    }
+
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
+        topBar = {
+            // v0.16.8: STACKED wide form (tablet mode on a narrow
+            // window — a portrait phone) trades the side rail for
+            // a horizontal tab strip across the top: same six
+            // tabs, same escape semantics, nothing squeezed.
+            if (tabletMode && wideForm == WideForm.STACKED) {
+                JiboNavTopBar(selected = tab, onSelect = { selectTab(it) })
+            }
+        },
         bottomBar = {
+            // v0.16.7: tablet mode stands the tabs upright on the
+            // left (JiboNavRail, inside the content row below) and
+            // the bottom bar leaves entirely.
+            if (!tabletMode) {
             NavigationBar(containerColor = MaterialTheme.colorScheme.surface) {
                 // v0.14.3: six tabs, self-drawn icons (NavIcons.kt),
                 // each with its own FIXED color (independent of the
                 // theme): selected = full color for icon + label with
                 // a low-alpha pill of the same hue; unselected = the
                 // same hue at low alpha instead of the old stock grey.
-                data class NavTab(val label: String, val icon: androidx.compose.ui.graphics.vector.ImageVector, val color: Color)
-                val tabs = listOf(
-                    NavTab("主页", NavIconHome, Color(0xFF4FC3F7)),
-                    NavTab("电影", NavIconFilm, Color(0xFFF85A0C)),
-                    NavTab("剧集", NavIconTv, Color(0xFFB388FF)),
-                    NavTab("历史", NavIconClock, Color(0xFF4DD0E1)),
-                    NavTab("评分", NavIconStar, Color(0xFFFFCA28)),
-                    NavTab("我的", NavIconPerson, Color(0xFFEC407A))
-                )
-                tabs.forEachIndexed { idx, t ->
+                // v0.16.7: the tab list itself is JiboNavTabs now —
+                // one definition for bar and rail alike.
+                JiboNavTabs.forEachIndexed { idx, t ->
                     // v0.15.26: hand-rolled tab item. The stock
                     // NavigationBarItem kept painting a dark 64x32
                     // indicator pill behind our tile on the user's
@@ -548,32 +740,13 @@ fun CinemaRoot(onThemeSelected: (Int) -> Unit) {
                     // (two field screenshots), so the item is now a
                     // plain clickable column — tile + label, nothing
                     // else in the stack that could paint behind it.
-                    // v0.14.1: a tab tap is the universal escape — it
-                    // clears EVERY full-screen state the content
-                    // `when` ranks above the tabs.
                     val interaction = remember { androidx.compose.foundation.interaction.MutableInteractionSource() }
                     Column(
                         Modifier.weight(1f).fillMaxHeight()
                             .clickable(
                                 interactionSource = interaction,
                                 indication = null
-                            ) {
-                                tab = idx
-                                detail = null
-                                searchOpen = false
-                                aboutOpen = false
-                                haoOpen = false
-                                diagOpen = false
-                                // v0.16.5: tutorialOpen was missing
-                                // from this list — with the tutorial
-                                // open, tab taps set `tab` but the
-                                // content `when` still ranked the
-                                // tutorial branch first, so every
-                                // tap looked dead (field report).
-                                tutorialOpen = false
-                                browseSource = null
-                                showBrowser = false
-                            },
+                            ) { selectTab(idx) },
                         horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.Center
                     ) {
@@ -598,9 +771,24 @@ fun CinemaRoot(onThemeSelected: (Int) -> Unit) {
                     }
                 }
             }
+            }
         }
     ) { padding ->
-        Box(Modifier.fillMaxSize().padding(padding)) {
+        // v0.16.7: the whole content tree reads the tablet flag
+        // through LocalTabletMode; in tablet mode the rail stands
+        // at the row's left and the pages take the rest.
+        CompositionLocalProvider(
+            LocalTabletMode provides tabletMode,
+            LocalWideForm provides wideForm
+        ) {
+        Row(Modifier.fillMaxSize().padding(padding)) {
+            // v0.16.8: the rail only stands where the form gives
+            // it room (COMPACT icon-only, FULL labelled); STACKED
+            // uses the top strip in the Scaffold's topBar instead.
+            if (tabletMode && wideForm != WideForm.STACKED) {
+                JiboNavRail(form = wideForm, selected = tab, onSelect = { selectTab(it) })
+            }
+            Box(Modifier.weight(1f).fillMaxHeight()) {
             // v0.14.3: wallpaper layer — composed ONLY while a main-tab
             // branch (主页/电影/剧集/历史/评分/我的/夯， or the empty
             // state) is on screen. Browse / detail / search / about
@@ -747,6 +935,24 @@ fun CinemaRoot(onThemeSelected: (Int) -> Unit) {
                     sources = sources,
                     errors = errors,
                     scanning = scanning,
+                    // v0.16.7: the tablet-mode switch lives on this
+                    // page; flipping it re-lays-out the whole shell
+                    // (and every screen under LocalTabletMode) at
+                    // once, no restart.
+                    tabletMode = tabletMode,
+                    onTabletModeChange = { v ->
+                        Prefs.setTabletMode(context, v)
+                        tabletMode = v
+                        // v0.16.9: rotation follows the switch
+                        // immediately — on unlocks the sensor,
+                        // off re-locks portrait (and rotates
+                        // back if currently sideways).
+                        var ctx: android.content.Context? = context
+                        while (ctx is ContextWrapper && ctx !is Activity) {
+                            ctx = ctx.baseContext
+                        }
+                        (ctx as? Activity)?.let { applyTabletOrientation(it, v) }
+                    },
                     deviceEnabled = deviceEnabled,
                     onToggleDevice = { v ->
                         Prefs.setDeviceSourceEnabled(context, v)
@@ -811,6 +1017,8 @@ fun CinemaRoot(onThemeSelected: (Int) -> Unit) {
                 )
             }
             }
+            }
+        }
         }
     }
 
