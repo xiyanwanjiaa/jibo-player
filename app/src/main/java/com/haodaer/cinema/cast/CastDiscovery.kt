@@ -118,7 +118,14 @@ object CastDiscovery {
                         )
                         val location = headerValue(text, "LOCATION") ?: continue
                         if (!describedLocations.add(location)) continue
-                        val device = describe(location) ?: continue
+                        // S11: only fetch a description from the
+                        // very host that answered SSDP, over plain
+                        // http with no userinfo — a LOCATION
+                        // pointing elsewhere is an SSRF lure at
+                        // other LAN services.
+                        val sender = pkt.address?.hostAddress ?: continue
+                        if (!isSameHostHttp(location, sender)) continue
+                        val device = describe(location, sender) ?: continue
                         if (byUdn.put(device.udn, device) == null) {
                             DiagLog.log("投屏", "发现设备：${device.name}（${device.udn.take(24)}…）")
                             onFound(device)
@@ -145,22 +152,49 @@ object CastDiscovery {
         return null
     }
 
+    /** True when [url] is http(s), carries no userinfo, and its
+     * host is exactly [expectedHost] (the SSDP sender). */
+    private fun isSameHostHttp(url: String, expectedHost: String): Boolean {
+        return try {
+            val u = java.net.URL(url)
+            (u.protocol == "http" || u.protocol == "https") &&
+                u.userInfo.isNullOrEmpty() &&
+                u.host.equals(expectedHost, ignoreCase = true) &&
+                (u.port == -1 || u.port in 1..65535)
+        } catch (_: Exception) { false }
+    }
+
     /** Fetches and parses one device description; null when the
-     * device is not a renderer or lacks AVTransport. */
-    private fun describe(location: String): CastDevice? {
+     * device is not a renderer or lacks AVTransport. The body is
+     * size-capped: a description document is a few KB, anything
+     * huge is not a TV. */
+    private fun describe(location: String, senderHost: String): CastDevice? {
         val body = try {
             http.newCall(Request.Builder().url(location).build())
                 .execute().use { resp ->
                     if (!resp.isSuccessful) return null
-                    resp.body?.string()
+                    val stream = resp.body?.byteStream() ?: return null
+                    val buf = java.io.ByteArrayOutputStream()
+                    val chunk = ByteArray(8192)
+                    var total = 0
+                    while (true) {
+                        val n = stream.read(chunk)
+                        if (n < 0) break
+                        total += n
+                        if (total > 512 * 1024) return null
+                        buf.write(chunk, 0, n)
+                    }
+                    String(buf.toByteArray(), Charsets.UTF_8)
                 }
         } catch (_: Exception) {
             null
         } ?: return null
-        return parseDescription(location, body)
+        return parseDescription(location, body, senderHost)
     }
 
-    internal fun parseDescription(location: String, xml: String): CastDevice? {
+    internal fun parseDescription(
+        location: String, xml: String, senderHost: String? = null
+    ): CastDevice? {
         var urlBase: String? = null
         var friendlyName: String? = null
         var udn: String? = null
@@ -224,14 +258,24 @@ object CastDiscovery {
             return null
         }
         if (deviceType?.contains("MediaRenderer") != true) return null
-        val base = urlBase ?: location
+        // S11: URLBase and every controlURL must stay on the
+        // description's own host (== the SSDP sender when known).
+        // A description that redirects SOAP control to another
+        // LAN address is rejected, not followed.
+        val locationHost = try {
+            java.net.URL(location).host
+        } catch (_: Exception) { null } ?: return null
+        val expectedHost = senderHost ?: locationHost
+        if (!locationHost.equals(expectedHost, ignoreCase = true)) return null
+        val base = urlBase?.takeIf { isSameHostHttp(it, expectedHost) } ?: location
         fun resolve(rel: String?): String? {
             if (rel.isNullOrBlank()) return null
-            return try {
+            val abs = try {
                 java.net.URL(java.net.URL(base), rel).toString()
             } catch (_: Exception) {
-                null
+                return null
             }
+            return abs.takeIf { isSameHostHttp(it, expectedHost) }
         }
         val avt = resolve(
             services.entries.firstOrNull { it.key.contains("AVTransport") }?.value

@@ -98,13 +98,23 @@ class CastService : Service() {
             .setOngoing(true)
             .addAction(0, "停止投屏", stopIntent)
             .build()
-        if (Build.VERSION.SDK_INT >= 29) {
-            startForeground(
-                NOTIFICATION_ID, notification,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
-            )
-        } else {
-            startForeground(NOTIFICATION_ID, notification)
+        // Bug-hunt C13: same guard as BackgroundPlayService —
+        // startForeground can throw inside onStartCommand where
+        // the starter's catch cannot reach it. The cast session
+        // itself continues; only keep-alive is lost.
+        try {
+            if (Build.VERSION.SDK_INT >= 29) {
+                startForeground(
+                    NOTIFICATION_ID, notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
+                )
+            } else {
+                startForeground(NOTIFICATION_ID, notification)
+            }
+        } catch (e: Exception) {
+            com.haodaer.cinema.core.DiagLog.log("投屏", "前台服务启动被系统拒绝：${e.javaClass.simpleName}")
+            releaseLocks()
+            stopSelf()
         }
         return START_NOT_STICKY
     }

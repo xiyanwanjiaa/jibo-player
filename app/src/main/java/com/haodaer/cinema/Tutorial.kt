@@ -40,7 +40,7 @@ fun TutorialScreen(onBack: () -> Unit) {
         Modifier.wideContentMax(tablet, form)
             .background(MaterialTheme.colorScheme.background.copy(alpha = 0.86f))
             .verticalScroll(rememberScrollState())
-            .padding(horizontal = 20.dp)
+            .padding(horizontal = pageSidePadding())
     ) {
         Spacer(Modifier.height(16.dp))
         Text(
@@ -116,8 +116,11 @@ fun TutorialScreen(onBack: () -> Unit) {
         TutorialSection(
             "十、壁纸与主题",
             "「我的 → 自定义壁纸」从文件夹里选一张图铺满主界面（播放页不动），自动压一层罩保证文字可读，随时可换可清。",
-            "主题有 7 套，每套连背景基调一起换：小极·原色（绿）、小极·天蓝（蓝）、小极·金黄（金）、小极·正红（红）、小极·粉红（粉）、小极·银白（浅色）、小极·纯黑（纯黑）。图片缓存上限也在「我的」里可调，默认 500MB 很宽裕。",
-            "打开影片时居中转圈的是 Q 版小极（底下那行字是「小极加载中」），她身上的颜色跟你当前主题走：选了天蓝主题，转圈的就是天蓝那版小极，七套主题各有一版。"
+            // TV 专属（2026-12-16 用户定）：TV 版单主题原色青绿。
+            if (com.haodaer.cinema.core.Prefs.isTv) "TV 版就一套原色青绿主题，海边码头底图、主题模糊默认关。图片缓存上限也在「我的」里可调，默认 500MB 很宽裕。"
+            else "主题有 7 套，每套连背景基调一起换：小极·原色（绿）、小极·天蓝（蓝）、小极·金黄（金）、小极·正红（红）、小极·粉红（粉）、小极·银白（浅色）、小极·纯黑（纯黑）。图片缓存上限也在「我的」里可调，默认 500MB 很宽裕。",
+            if (com.haodaer.cinema.core.Prefs.isTv) "打开影片时居中转圈的是 Q 版小极（底下那行字是「小极加载中」），原色青绿一版。"
+            else "打开影片时居中转圈的是 Q 版小极（底下那行字是「小极加载中」），她身上的颜色跟你当前主题走：选了天蓝主题，转圈的就是天蓝那版小极，七套主题各有一版。"
         )
         TutorialSection(
             "十一、常见问题",

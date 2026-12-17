@@ -12,6 +12,7 @@ import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
@@ -73,7 +74,7 @@ object Browser {
     }
 
     fun listSmb(source: MediaSource, relPath: String): FolderListing {
-        val root = parseSmbRoot(source.root) ?: throw IOException("SMB 地址不完整")
+        val root = parseSmbRoot(normalizeSmbRoot(source.root)) ?: throw IOException("SMB 地址不完整")
         val dirs = mutableListOf<String>()
         val raws = mutableListOf<RawVideo>()
         SmbNet.openShare(source).use { ses ->
@@ -90,17 +91,19 @@ object Browser {
                 }
             }
         }
-        return FolderListing(dirs.sorted(), raws)
+        return FolderListing(dirs.distinct().sorted(), raws.distinctBy { it.uri })
     }
 
     /** Recursive enumeration for folder pinning; relParents come out
      * relative to [relBase] and unreadable subfolders are skipped. */
     fun enumerateSmb(source: MediaSource, relBase: String): List<RawVideo> {
-        val root = parseSmbRoot(source.root) ?: throw IOException("SMB 地址不完整")
+        val root = parseSmbRoot(normalizeSmbRoot(source.root)) ?: throw IOException("SMB 地址不完整")
         val out = mutableListOf<RawVideo>()
+        val visited = HashSet<String>()
         SmbNet.openShare(source).use { ses ->
             fun walk(rel: String, depth: Int) {
-                if (depth > 16) return
+                if (depth > 16 || out.size >= Scanner.MAX_RAW_ITEMS) return
+                if (!visited.add(rel.lowercase()) || visited.size > Scanner.MAX_DIRS) return
                 val full = smbFull(root, if (relBase.isEmpty()) rel else if (rel.isEmpty()) relBase else "$relBase/$rel")
                 val entries = try { ses.share.list(full.replace('/', '\\')) } catch (_: Exception) { return }
                 for (e in entries) {
@@ -139,14 +142,16 @@ object Browser {
                 raws += RawVideo(e.name, relPath, e.url, e.modified, e.size)
             }
         }
-        return FolderListing(dirs.sorted(), raws, davDirUrls = urls)
+        return FolderListing(dirs.distinct().sorted(), raws.distinctBy { it.uri }, davDirUrls = urls)
     }
 
     fun enumerateDav(source: MediaSource, baseUrl: String): List<RawVideo> {
         val client = Scanner.davClient()
         val out = mutableListOf<RawVideo>()
+        val visited = HashSet<String>()
         fun walk(url: String, rel: String, depth: Int) {
-            if (depth > 16) return
+            if (depth > 16 || out.size >= Scanner.MAX_RAW_ITEMS) return
+            if (!visited.add(Uri.decode(url.trimEnd('/'))) || visited.size > Scanner.MAX_DIRS) return
             val entries = try {
                 Scanner.propfind(client, source, if (url.endsWith('/')) url else "$url/")
             } catch (_: Exception) { return }
@@ -182,8 +187,10 @@ object Browser {
 
     fun enumerateLocal(root: DocumentFile): List<RawVideo> {
         val out = mutableListOf<RawVideo>()
+        val visited = HashSet<String>()
         fun walk(dir: DocumentFile, rel: String, depth: Int) {
-            if (depth > 16) return
+            if (depth > 16 || out.size >= Scanner.MAX_RAW_ITEMS) return
+            if (!visited.add(dir.uri.toString()) || visited.size > Scanner.MAX_DIRS) return
             val files = try { dir.listFiles() } catch (_: Exception) { return }
             for (f in files) {
                 val name = f.name ?: continue
@@ -370,32 +377,45 @@ fun BrowseScreen(
     }
     fun currentFolderName(): String = currentRel().substringAfterLast('/').ifEmpty { rootName }
 
+    // Request generation: fast descend/ascend used to let a slow
+    // earlier listing overwrite the current folder (E4).
+    var loadGen by remember(source.id) { mutableIntStateOf(0) }
     fun load() {
+        val gen = ++loadGen
+        // Capture navigation state NOW, not inside the IO lambda.
+        val capSmbRel = smbRel
+        val capDavUrl = davUrls.last()
+        val capDavRel = davRels.last()
+        val capLocalDir = localDirs.lastOrNull()
+        val capRel = currentRel()
         loading = true
         error = null
         scope.launch {
             try {
                 val listing = withContext(Dispatchers.IO) {
                     when (source.type) {
-                        SourceType.SMB -> Browser.listSmb(source, smbRel)
-                        SourceType.WEBDAV -> Browser.listDav(source, davUrls.last(), davRels.last())
-                        SourceType.LOCAL -> Browser.listLocal(localDirs.last(), currentRel())
+                        SourceType.SMB -> Browser.listSmb(source, capSmbRel)
+                        SourceType.WEBDAV -> Browser.listDav(source, capDavUrl, capDavRel)
+                        SourceType.LOCAL -> Browser.listLocal(
+                            capLocalDir ?: error("本地文件夹不可用"), capRel)
                         // The device index is flat (MediaStore) —
                         // it is never opened in the browser.
                         SourceType.DEVICE -> error("本机视频不支持文件夹浏览")
                     }
                 }
+                if (gen != loadGen) return@launch
                 dirNames = listing.dirs
                 davDirUrls = listing.davDirUrls
                 localChildDirs = listing.localDirs
                 folderItems = Scanner.buildItems(source, listing.raws, rootName)
             } catch (e: Exception) {
                 if (e is CancellationException) throw e
-                error = if (source.type == SourceType.SMB) SmbErrors.display(e) else (e.message ?: "读取失败")
+                if (gen != loadGen) return@launch
+                error = if (source.type == SourceType.SMB) SmbErrors.display(e, userName = source.user) else (e.message ?: "读取失败")
                 dirNames = emptyList()
                 folderItems = emptyList()
             } finally {
-                loading = false
+                if (gen == loadGen) loading = false
             }
         }
     }
@@ -504,7 +524,7 @@ fun BrowseScreen(
     // v0.16.7: WideContent — tablet mode caps the column.
     val tablet = LocalTabletMode.current
     val form = LocalWideForm.current
-    Column(Modifier.wideContentMax(tablet, form).padding(horizontal = 20.dp)) {
+    Column(Modifier.wideContentMax(tablet, form).padding(horizontal = pageSidePadding())) {
         Spacer(Modifier.height(16.dp))
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text(
@@ -549,7 +569,7 @@ fun BrowseScreen(
             Spacer(Modifier.height(10.dp))
         }
         LazyColumn(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            items(dirNames, key = { "d:$it" }) { name ->
+            itemsIndexed(dirNames, key = { i, name -> "d:$i:$name" }) { _, name ->
                 Row(
                     Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp))
                         .background(MaterialTheme.colorScheme.surface)
@@ -582,7 +602,7 @@ fun BrowseScreen(
                     Text("›", color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 18.sp)
                 }
             }
-            items(folderItems, key = { "v:${it.uri}" }) { item ->
+            itemsIndexed(folderItems, key = { i, item -> "v:$i:${item.sourceId}|${item.uri}" }) { _, item ->
                 Row(
                     Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp))
                         .background(MaterialTheme.colorScheme.surface)

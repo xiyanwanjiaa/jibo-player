@@ -15,6 +15,7 @@ import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
@@ -188,9 +189,14 @@ fun sortMovies(
         return if (ascending) list.sortedBy { it.title }
         else list.sortedByDescending { it.title }
     }
-    return list.sortedWith { a, b ->
-        val ka = movieSortValue(context, a, sort, ratings, durations)
-        val kb = movieSortValue(context, b, sort, ratings, durations)
+    // E1: sort values (rating sort reads meta cache files) are
+    // precomputed once per item; the comparator only reads the map
+    // instead of doing O(n log n) file IO on the main thread.
+    val values = list.map { movieSortValue(context, it, sort, ratings, durations) }
+    return list.indices.sortedWith { ia, ib ->
+        val a = list[ia]; val b = list[ib]
+        val ka = values[ia]
+        val kb = values[ib]
         when {
             ka == null && kb == null -> a.title.compareTo(b.title)
             ka == null -> 1
@@ -198,7 +204,7 @@ fun sortMovies(
             ka != kb -> if (ascending) ka.compareTo(kb) else kb.compareTo(ka)
             else -> a.title.compareTo(b.title)
         }
-    }
+    }.map { list[it] }
 }
 
 fun sortShows(
@@ -211,9 +217,11 @@ fun sortShows(
         return if (ascending) list.sortedBy { it.name }
         else list.sortedByDescending { it.name }
     }
-    return list.sortedWith { a, b ->
-        val ka = showSortValue(context, a, sort, ratings, durations)
-        val kb = showSortValue(context, b, sort, ratings, durations)
+    val values = list.map { showSortValue(context, it, sort, ratings, durations) }
+    return list.indices.sortedWith { ia, ib ->
+        val a = list[ia]; val b = list[ib]
+        val ka = values[ia]
+        val kb = values[ib]
         when {
             ka == null && kb == null -> a.name.compareTo(b.name)
             ka == null -> 1
@@ -221,7 +229,7 @@ fun sortShows(
             ka != kb -> if (ascending) ka.compareTo(kb) else kb.compareTo(ka)
             else -> a.name.compareTo(b.name)
         }
-    }
+    }.map { list[it] }
 }
 
 // ---------- shared UI pieces ----------
@@ -233,7 +241,7 @@ fun FilterSegment(selected: Int, onSelect: (Int) -> Unit) {
         listOf("全部", "未看", "收藏", "已评分").forEachIndexed { idx, label ->
             val active = selected == idx
             Box(
-                Modifier.clip(RoundedCornerShape(50))
+                Modifier.tvFocusRing(RoundedCornerShape(50)).clip(RoundedCornerShape(50))
                     .background(if (active) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceVariant)
                     .clickable { onSelect(idx) }
                     .padding(horizontal = 14.dp, vertical = 7.dp)
@@ -354,7 +362,7 @@ fun BadgedPoster(
     modifier: Modifier = Modifier,
     myRating: Int = 0 // v0.12: local user rating 1–5 (shows: best episode), 0 = unrated
 ) {
-    Column(modifier.combinedClickable(onClick = onClick, onLongClick = onLongClick)) {
+    Column(modifier.tvFocusRing(RoundedCornerShape(16.dp)).combinedClickable(onClick = onClick, onLongClick = onLongClick)) {
         Box(Modifier.fillMaxWidth().aspectRatio(2f / 3f).clip(RoundedCornerShape(16.dp))) {
             PosterImage(item, sources, Modifier.fillMaxSize())
             if (watched) {
@@ -580,7 +588,14 @@ fun DetailScreen(
                 // One resolution identifies the whole show: remember the
                 // subject id for every episode so rating sort and later
                 // visits hit the cache directly.
-                showEps.forEach { ItemState.setDoubanId(context, ItemState.key(it), m.doubanId) }
+                // E5: skip episodes already carrying this id so a
+                // revisit does not rewrite the sidecar per episode.
+                showEps.forEach {
+                    val k = ItemState.key(it)
+                    if (ItemState.doubanId(context, k) != m.doubanId) {
+                        ItemState.setDoubanId(context, k, m.doubanId)
+                    }
+                }
             }
         }
     }
@@ -625,7 +640,7 @@ fun DetailScreen(
     }
     fun setKind(kind: SourceKind?) {
         val targets = if (isShow) showEps else listOfNotNull(repItem)
-        targets.forEach { KindOverrides.set(context, ItemState.key(it), kind) }
+        KindOverrides.setAll(context, targets.map { ItemState.key(it) }, kind)
         kindTick++
         onKindChanged()
     }
@@ -660,10 +675,8 @@ fun DetailScreen(
         val targets = if (isShow) showEps else listOfNotNull(repItem)
         posterScope.launch {
             withContext(Dispatchers.IO) {
-                targets.forEach { t ->
-                    PosterOverrides.set(context, ItemState.key(t), url)
-                    CoverArt.bustCover(context, t)
-                }
+                PosterOverrides.setAll(context, targets.map { ItemState.key(it) }, url)
+                targets.forEach { t -> CoverArt.bustCover(context, t) }
                 repItem?.let { r ->
                     posterFile = CoverArt.resolve(context, r, sources)
                     frameFiles = CoverArt.frameGroup(context, r)
@@ -735,7 +748,7 @@ fun DetailScreen(
             }
             Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.38f)))
         }
-    Column(Modifier.fillMaxSize().padding(horizontal = 20.dp)) {
+    Column(Modifier.fillMaxSize().padding(horizontal = pageSidePadding())) {
         Spacer(Modifier.height(16.dp))
         Text(
             "‹ 返回", color = MaterialTheme.colorScheme.primary, fontSize = 17.sp,
@@ -960,8 +973,26 @@ fun DetailScreen(
                             Text(if (isFav) "已收藏" else "收藏本剧", maxLines = 1, softWrap = false)
                         }
                         TonalButton(onClick = {
-                            showEps.forEach { ItemState.setWatchedOverride(context, ItemState.key(it), !allWatched) }
-                            onMutated()
+                            // E5: only episodes whose override
+                            // actually changes, written off the main
+                            // thread (ItemState has no batch API in
+                            // this change's file set; each set still
+                            // persists, but no longer N full writes
+                            // on the UI thread for a long show).
+                            val target = !allWatched
+                            val eps = showEps
+                            posterScope.launch {
+                                withContext(Dispatchers.IO) {
+                                    val cur = ItemState.watchedOverrides(context)
+                                    eps.forEach {
+                                        val k = ItemState.key(it)
+                                        if (cur[k] != target) {
+                                            ItemState.setWatchedOverride(context, k, target)
+                                        }
+                                    }
+                                }
+                                onMutated()
+                            }
                         }, modifier = Modifier.weight(1f)) {
                             Icon(Icons.Filled.Check, contentDescription = null, tint = if (allWatched) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant)
                             Spacer(Modifier.width(6.dp))
@@ -1147,7 +1178,7 @@ fun DetailScreen(
                 // count-based form indexed the captured showEps list by
                 // position — the classic Lazy crash shape when a rescan
                 // swaps the dataset while the list is laid out.
-                items(showEps, key = { it.uri }) { ep ->
+                itemsIndexed(showEps, key = { i, ep -> "$i:${ep.sourceId}|${ep.uri}" }) { _, ep ->
                     val epWatched = watchedOf(ep, watchedOv, progressAll)
                     val p = progressAll[ep.uri]
                     Row(
@@ -1224,7 +1255,7 @@ fun DetailScreen(
                 // count-based form indexed the captured showEps list by
                 // position — the classic Lazy crash shape when a rescan
                 // swaps the dataset while the list is laid out.
-                items(showEps, key = { it.uri }) { ep ->
+                itemsIndexed(showEps, key = { i, ep -> "$i:${ep.sourceId}|${ep.uri}" }) { _, ep ->
                     val epWatched = watchedOf(ep, watchedOv, progressAll)
                     val p = progressAll[ep.uri]
                     Row(
@@ -1339,15 +1370,38 @@ fun SearchScreen(
     }
 
     fun norm(s: String): String = s.lowercase().filter { it.isLetterOrDigit() }
+    // v1.13 (r23 C1): search also matches the ALREADY-SCRAPED meta —
+    // original title / directors / casts / genres from the read-only
+    // cache (Meta.cached, zero network; unscraped items simply don't
+    // hit on those fields). Built once per library on IO so typing
+    // never does file reads; title hits work immediately, meta hits
+    // join when the map lands.
+    val context = LocalContext.current
+    val metaFields by produceState<Map<String, List<String>>>(emptyMap(), items) {
+        value = withContext(Dispatchers.IO) {
+            items.associate { item ->
+                val m = Meta.cached(context, item)
+                ItemState.key(item) to if (m == null) emptyList() else
+                    (listOfNotNull(m.originalTitle) + m.directors + m.casts + m.genres)
+                        .map { norm(it) }.filter { it.isNotEmpty() }
+            }
+        }
+    }
+    fun metaHit(item: VideoItem, q: String): Boolean =
+        metaFields[ItemState.key(item)]?.any { it.contains(q) } == true
     val q = norm(query)
     val movieHits = if (q.isEmpty()) emptyList()
-    else items.filter { it.kind == Kind.MOVIE && norm(it.title).contains(q) }
+    else items.filter {
+        it.kind == Kind.MOVIE && (norm(it.title).contains(q) || metaHit(it, q))
+    }
     val showHits = if (q.isEmpty()) emptyList()
     else groupShows(items.filter { it.kind == Kind.EPISODE }).filter { s ->
-        norm(s.name).contains(q) || s.episodes.any { norm(it.title).contains(q) }
+        norm(s.name).contains(q) || s.episodes.any {
+            norm(it.title).contains(q) || metaHit(it, q)
+        }
     }
 
-    Column(Modifier.fillMaxSize().padding(horizontal = 20.dp)) {
+    Column(Modifier.fillMaxSize().padding(horizontal = pageSidePadding())) {
         Spacer(Modifier.height(16.dp))
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text(
@@ -1357,7 +1411,7 @@ fun SearchScreen(
             OutlinedTextField(
                 value = query,
                 onValueChange = { query = it },
-                placeholder = { Text("搜索片名 / 剧名（支持原名）") },
+                placeholder = { Text("搜索片名 / 剧名 / 原名 / 演职 / 类型") },
                 leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null) },
                 singleLine = true,
                 modifier = Modifier.weight(1f)
@@ -1367,7 +1421,7 @@ fun SearchScreen(
         }
         Spacer(Modifier.height(16.dp))
         if (q.isEmpty()) {
-            Text("输入关键词，跨电影和剧集一起搜。点结果进详情，长按直接播放。", color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 14.sp)
+            Text("输入关键词，跨电影和剧集一起搜；已刮到的原名、导演、演员、类型也能搜。点结果进详情，长按直接播放。", color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 14.sp)
         } else if (movieHits.isEmpty() && showHits.isEmpty()) {
             EmptyHint(Icons.Filled.Search, "没找到和「$query」相关的条目。")
         }

@@ -31,11 +31,133 @@ import org.json.JSONObject
 import org.xmlpull.v1.XmlPullParser
 import java.io.File
 import java.io.IOException
+import java.io.InputStream
+import java.io.OutputStream
 import java.io.StringReader
 import java.text.SimpleDateFormat
 import java.util.Locale
 import java.util.TimeZone
 import java.util.concurrent.TimeUnit
+
+
+/**
+ * Shared IO caps + atomic sidecar writes (bug-hunt C6/C7/F9):
+ * every network body / downloaded file / sidecar JSON in the app
+ * package goes through here so no server response or half-written
+ * file can OOM the process or wipe a store. Over-cap reads return
+ * null / throw IOException; callers already fail soft on both.
+ */
+internal object IoCaps {
+    const val TEXT_MAX = 4 * 1024 * 1024        // JSON/HTML API bodies
+    const val DAV_MAX = 16 * 1024 * 1024        // PROPFIND multistatus
+    const val POSTER_MAX = 8L * 1024 * 1024     // poster images
+    const val SIDECAR_MAX = 16 * 1024 * 1024    // sidecar JSON files
+
+    /** Capped OkHttp body -> text; null when absent or over [maxBytes]. */
+    fun bodyText(body: okhttp3.ResponseBody?, maxBytes: Int = TEXT_MAX): String? {
+        if (body == null) return null
+        if (body.contentLength() > maxBytes) return null
+        val charset = body.contentType()?.charset(Charsets.UTF_8) ?: Charsets.UTF_8
+        val bytes = readCapped(body.byteStream(), maxBytes) ?: return null
+        return String(bytes, charset)
+    }
+
+    /** Capped stream -> text; null when absent or over [maxBytes]. */
+    fun streamText(input: InputStream?, maxBytes: Int = TEXT_MAX): String? {
+        if (input == null) return null
+        val bytes = readCapped(input, maxBytes) ?: return null
+        return String(bytes, Charsets.UTF_8)
+    }
+
+    private fun readCapped(input: InputStream, maxBytes: Int): ByteArray? {
+        val out = java.io.ByteArrayOutputStream(minOf(maxBytes, 64 * 1024))
+        val buf = ByteArray(64 * 1024)
+        var total = 0
+        while (true) {
+            val n = input.read(buf)
+            if (n < 0) break
+            total += n
+            if (total > maxBytes) return null
+            out.write(buf, 0, n)
+        }
+        return out.toByteArray()
+    }
+
+    /** Stream copy with a hard ceiling; throws past [maxBytes]. */
+    fun copyCapped(input: InputStream, out: OutputStream, maxBytes: Long): Long {
+        val buf = ByteArray(64 * 1024)
+        var total = 0L
+        while (true) {
+            val n = input.read(buf)
+            if (n < 0) break
+            total += n
+            if (total > maxBytes) throw IOException("文件超过大小上限")
+            out.write(buf, 0, n)
+        }
+        return total
+    }
+
+    /** JPEG/PNG/WebP/GIF magic — a 200 HTML error page is not a poster. */
+    fun hasImageMagic(head: ByteArray): Boolean {
+        if (head.size >= 3 && head[0] == 0xFF.toByte() && head[1] == 0xD8.toByte() &&
+            head[2] == 0xFF.toByte()) return true
+        if (head.size >= 8 && head[0] == 0x89.toByte() && head[1] == 'P'.code.toByte() &&
+            head[2] == 'N'.code.toByte() && head[3] == 'G'.code.toByte()) return true
+        if (head.size >= 12 && String(head, 0, 4, Charsets.US_ASCII) == "RIFF" &&
+            String(head, 8, 4, Charsets.US_ASCII) == "WEBP") return true
+        if (head.size >= 6 && String(head, 0, 6, Charsets.US_ASCII).let {
+                it == "GIF87a" || it == "GIF89a" }) return true
+        return false
+    }
+
+    fun fileHasImageMagic(f: File): Boolean = try {
+        f.inputStream().use { ins ->
+            val head = ByteArray(12)
+            var off = 0
+            while (off < head.size) {
+                val n = ins.read(head, off, head.size - off)
+                if (n < 0) break
+                off += n
+            }
+            hasImageMagic(head.copyOf(off))
+        }
+    } catch (_: Exception) { false }
+
+    /**
+     * Atomic text write: same-dir temp + rename, previous content
+     * kept as `<name>.bak`. A crash mid-write leaves either the old
+     * file or the new one, never a truncated half.
+     */
+    fun writeTextAtomic(file: File, text: String): Boolean {
+        val dir = file.parentFile ?: return false
+        val tmp = File(dir, file.name + ".tmp-" + Thread.currentThread().id +
+            "-" + System.nanoTime())
+        return try {
+            tmp.writeText(text)
+            if (file.exists() && file.length() in 1L..SIDECAR_MAX.toLong()) {
+                try { file.copyTo(File(dir, file.name + ".bak"), overwrite = true) }
+                catch (_: Exception) {}
+            }
+            if (tmp.renameTo(file)) true
+            else {
+                // Rename over an existing file can fail on some FSes.
+                if (file.exists()) file.delete()
+                tmp.renameTo(file)
+            }
+        } catch (_: Exception) {
+            try { tmp.delete() } catch (_: Exception) {}
+            false
+        }
+    }
+
+    /** Sidecar read with ceiling + .bak fallback (F9 recovery). */
+    fun readSidecarText(file: File): String? {
+        fun read(f: File): String? = try {
+            if (f.isFile && f.length() in 1L..SIDECAR_MAX.toLong()) f.readText() else null
+        } catch (_: Exception) { null }
+        return read(file) ?: read(File(file.parentFile, file.name + ".bak"))
+    }
+}
 
 @Entity(tableName = "progress")
 data class ProgressEntity(
@@ -105,6 +227,25 @@ data class RawVideo(
 data class ScanOutcome(val items: List<VideoItem>, val skippedDirs: Int)
 
 object Scanner {
+    // Bug-hunt C8 / TV C7: hard ceilings so a symlink/junction/
+    // href loop or a pathological NAS tree cannot walk forever.
+    const val MAX_RAW_ITEMS = 100_000
+    const val MAX_DIRS = 20_000
+
+    // Bug-hunt F7 (partial, Data side): per-source scan generation.
+    // A newer scan of the same source supersedes an older in-flight
+    // one; the old walk aborts at the next directory instead of
+    // hammering the NAS to completion. (Discarding the old rescan's
+    // merged result still needs a generation check in MainActivity,
+    // which is outside this change's file set.)
+    private val scanGens = java.util.concurrent.ConcurrentHashMap<String, java.util.concurrent.atomic.AtomicInteger>()
+    private fun nextGen(sourceId: String): Int =
+        scanGens.computeIfAbsent(sourceId) { java.util.concurrent.atomic.AtomicInteger(0) }
+            .incrementAndGet()
+    private fun isCurrent(sourceId: String, gen: Int): Boolean =
+        scanGens[sourceId]?.get() == gen
+    class ScanSuperseded : IOException("扫描已被新一轮取代")
+
     private val VIDEO_EXT = setOf("mp4", "mkv", "avi", "mov", "webm", "ts", "m2ts", "flv", "wmv", "mpg", "mpeg", "3gp")
     private val EP_REGEX = Regex("(?i)[ ._-]S(\\d{1,2})E(\\d{1,3})")
     private val JUNK = Regex("(?i)\\b(2160p|1080p|720p|480p|4k|bluray|web[- ]?dl|webrip|hdtv|x264|x265|h\\.?264|h\\.?265|hevc|aac|dts|remux|proper|repack)\\b")
@@ -219,8 +360,13 @@ object Scanner {
                     val parent = raw.relParent.substringAfterLast('/').ifEmpty { null }
                     classify(raw.name, parent, raw.uri, raw.modified, source.id, raw.size)
                 }
+                // uri -> relParent map up front: the old per-item
+                // linear scan made AUTO classification O(n^2) on
+                // large libraries (bug-hunt C8 / TV C8).
+                val relByUri = HashMap<String, String>(raws.size)
+                for (r in raws) if (r.uri !in relByUri) relByUri[r.uri] = r.relParent
                 val byFolder = classified.filter { it.kind == Kind.MOVIE }
-                    .groupBy { item -> raws.firstOrNull { it.uri == item.uri }?.relParent ?: "" }
+                    .groupBy { item -> relByUri[item.uri] ?: "" }
                 val convert = mutableMapOf<String, Pair<String, Int>>() // uri -> (showName, episode)
                 for ((folder, group) in byFolder) {
                     if (folder.isEmpty() || group.size < 2) continue
@@ -237,7 +383,7 @@ object Scanner {
                     val c = convert[item.uri]
                     if (c == null) item else item.copy(
                         kind = Kind.EPISODE, showName = c.first,
-                        season = seasonFromPath(raws.firstOrNull { it.uri == item.uri }?.relParent ?: ""),
+                        season = seasonFromPath(relByUri[item.uri] ?: ""),
                         episode = c.second
                     )
                 }
@@ -246,11 +392,16 @@ object Scanner {
         return items.sortedByDescending { it.modified }
     }
 
-    fun scanSource(context: Context, source: MediaSource): ScanOutcome = when (source.type) {
-        SourceType.LOCAL -> scanLocal(context, source)
-        SourceType.SMB -> scanSmb(source)
-        SourceType.WEBDAV -> scanWebDav(source)
-        SourceType.DEVICE -> scanDevice(context, source)
+    fun scanSource(context: Context, source: MediaSource): ScanOutcome {
+        val gen = nextGen(source.id)
+        val out = when (source.type) {
+            SourceType.LOCAL -> scanLocal(context, source, gen)
+            SourceType.SMB -> scanSmb(source, gen)
+            SourceType.WEBDAV -> scanWebDav(source, gen)
+            SourceType.DEVICE -> scanDevice(context, source)
+        }
+        if (!isCurrent(source.id, gen)) throw ScanSuperseded()
+        return out
     }
 
     // ---------- device (MediaStore, v0.15.18) ----------
@@ -260,9 +411,28 @@ object Scanner {
         if (Build.VERSION.SDK_INT >= 33) Manifest.permission.READ_MEDIA_VIDEO
         else Manifest.permission.READ_EXTERNAL_STORAGE
 
-    fun devicePermissionGranted(context: Context): Boolean =
-        ContextCompat.checkSelfPermission(context, deviceVideoPermission()) ==
-            PackageManager.PERMISSION_GRANTED
+    fun devicePermissionGranted(context: Context): Boolean {
+        if (ContextCompat.checkSelfPermission(context, deviceVideoPermission()) ==
+            PackageManager.PERMISSION_GRANTED) return true
+        // Bug-hunt F19: Android 14 partial media access — the user
+        // picked "仅选定照片" and MediaStore legitimately returns
+        // just those videos; treating it as ungranted scanned empty.
+        if (Build.VERSION.SDK_INT >= 34) {
+            return ContextCompat.checkSelfPermission(
+                context, Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED
+            ) == PackageManager.PERMISSION_GRANTED
+        }
+        return false
+    }
+
+    /** True when access is partial (selected-items only, API 34+). */
+    fun devicePartialAccess(context: Context): Boolean =
+        Build.VERSION.SDK_INT >= 34 &&
+            ContextCompat.checkSelfPermission(context, deviceVideoPermission()) !=
+                PackageManager.PERMISSION_GRANTED &&
+            ContextCompat.checkSelfPermission(
+                context, Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED
+            ) == PackageManager.PERMISSION_GRANTED
 
     /**
      * v0.15.18: the built-in source — every video MediaStore knows
@@ -302,6 +472,7 @@ object Scanner {
                         c.getColumnIndexOrThrow(MediaStore.Video.Media.DATA)
                     }
                     while (c.moveToNext()) {
+                        if (raws.size >= MAX_RAW_ITEMS) break
                         val name = c.getString(nameC) ?: continue
                         if (!isVideoName(name)) continue
                         val relParent = if (Build.VERSION.SDK_INT >= 29) {
@@ -329,24 +500,28 @@ object Scanner {
             DiagLog.log("扫描", "本机视频：MediaStore 查询失败 ${e.message?.take(60)}")
             return ScanOutcome(emptyList(), 0)
         }
-        DiagLog.log("扫描", "本机视频：索引 ${raws.size} 个文件")
+        DiagLog.log("扫描", "本机视频：索引 ${raws.size} 个文件" +
+            if (devicePartialAccess(context)) "（部分媒体访问，仅选定项）" else "")
         return ScanOutcome(buildItems(source, raws, "本机视频"), 0)
     }
 
     // ---------- local (SAF) ----------
 
-    private fun scanLocal(context: Context, source: MediaSource): ScanOutcome {
+    private fun scanLocal(context: Context, source: MediaSource, gen: Int): ScanOutcome {
         // Absolute-path roots (the EmptyState one-tap test folder,
         // which lives in the app-specific directory and holds no
         // SAF grant) walk with java.io.File instead; content://
         // tree roots keep the DocumentFile walk below, untouched.
-        if (source.root.startsWith("/")) return scanLocalFiles(source)
+        if (source.root.startsWith("/")) return scanLocalFiles(source, gen)
         val root = DocumentFile.fromTreeUri(context, Uri.parse(source.root))
             ?: return ScanOutcome(emptyList(), 0)
         val raws = mutableListOf<RawVideo>()
         var skipped = 0
+        val visited = HashSet<String>()
         fun walk(dir: DocumentFile, relParent: String, depth: Int) {
-            if (depth > 16) return
+            if (depth > 16 || raws.size >= MAX_RAW_ITEMS) return
+            if (!isCurrent(source.id, gen)) return
+            if (!visited.add(dir.uri.toString()) || visited.size > MAX_DIRS) return
             // v0.14 fix ②: a directory that refuses to list skips
             // itself only, never the whole source.
             val files = try { dir.listFiles() } catch (_: Exception) { skipped++; return }
@@ -354,7 +529,7 @@ object Scanner {
                 val name = f.name ?: continue
                 if (f.isDirectory) {
                     walk(f, if (relParent.isEmpty()) name else "$relParent/$name", depth + 1)
-                } else if (isVideoName(name)) {
+                } else if (isVideoName(name) && raws.size < MAX_RAW_ITEMS) {
                     raws += RawVideo(name, relParent, f.uri.toString(), f.lastModified(), f.length())
                 }
             }
@@ -372,19 +547,25 @@ object Scanner {
      * absolute path. A directory that refuses to list skips itself
      * only, mirroring the DocumentFile branch's skipped count.
      */
-    private fun scanLocalFiles(source: MediaSource): ScanOutcome {
+    private fun scanLocalFiles(source: MediaSource, gen: Int): ScanOutcome {
         val rootDir = File(source.root)
         val raws = mutableListOf<RawVideo>()
         var skipped = 0
+        val visited = HashSet<String>()
         fun walk(dir: File, relParent: String, depth: Int) {
-            if (depth > 16) return
+            if (depth > 16 || raws.size >= MAX_RAW_ITEMS) return
+            if (!isCurrent(source.id, gen)) return
+            // Canonical path: a symlink back to an ancestor is
+            // visited once, not once per depth level.
+            val canon = try { dir.canonicalPath } catch (_: Exception) { dir.absolutePath }
+            if (!visited.add(canon) || visited.size > MAX_DIRS) return
             val files = dir.listFiles()
             if (files == null) { skipped++; return }
             for (f in files) {
                 val name = f.name
                 if (f.isDirectory) {
                     walk(f, if (relParent.isEmpty()) name else "$relParent/$name", depth + 1)
-                } else if (isVideoName(name)) {
+                } else if (isVideoName(name) && raws.size < MAX_RAW_ITEMS) {
                     raws += RawVideo(name, relParent, f.absolutePath, f.lastModified(), f.length())
                 }
             }
@@ -395,8 +576,8 @@ object Scanner {
 
     // ---------- SMB ----------
 
-    private fun scanSmb(source: MediaSource): ScanOutcome {
-        val root = parseSmbRoot(source.root) ?: throw IOException("SMB 地址不完整")
+    private fun scanSmb(source: MediaSource, gen: Int): ScanOutcome {
+        val root = parseSmbRoot(normalizeSmbRoot(source.root)) ?: throw IOException("SMB 地址不完整")
         val raws = mutableListOf<RawVideo>()
         var skipped = 0
         val rootName = root.path.substringAfterLast('/').ifEmpty { root.share }
@@ -426,8 +607,13 @@ object Scanner {
             }
             fun relOf(slashPath: String): String =
                 slashPath.removePrefix(root.path).trim('/')
+            val visited = HashSet<String>()
             fun walk(slashPath: String, depth: Int) {
-                if (depth > 16) return
+                if (depth > 16 || raws.size >= MAX_RAW_ITEMS) return
+                if (!isCurrent(source.id, gen)) return
+                // SMB paths are case-insensitive; a junction loop
+                // revisits the same folder under another spelling.
+                if (!visited.add(slashPath.lowercase()) || visited.size > MAX_DIRS) return
                 // v0.14 fix ②: one unreadable directory skips itself
                 // only (counted + reported); the ROOT failing still
                 // fails the source so the Mine page shows the error.
@@ -445,7 +631,7 @@ object Scanner {
                     val isDir = (e.fileAttributes and 0x10L) != 0L
                     if (isDir) {
                         walk(child, depth + 1)
-                    } else if (isVideoName(name)) {
+                    } else if (isVideoName(name) && raws.size < MAX_RAW_ITEMS) {
                         // The directory listing already carries the
                         // file size (endOfFile) — free data, v0.14.4.
                         raws += RawVideo(name, relOf(slashPath), smbItemUri(source.id, root.share, child),
@@ -468,14 +654,18 @@ object Scanner {
         val size: Long = 0L
     )
 
-    private val davDateFormats = listOf(
-        SimpleDateFormat("EEE, dd MMM yyyy HH:mm:ss zzz", Locale.US),
-        SimpleDateFormat("EEE, dd MMM yyyy HH:mm:ss 'GMT'", Locale.US)
-    ).onEach { it.timeZone = TimeZone.getTimeZone("GMT") }
+    // SimpleDateFormat is not thread-safe and scans/browsing/
+    // prefetch parse dates concurrently (TV F13): one set per thread.
+    private val davDateFormats = ThreadLocal.withInitial {
+        listOf(
+            SimpleDateFormat("EEE, dd MMM yyyy HH:mm:ss zzz", Locale.US),
+            SimpleDateFormat("EEE, dd MMM yyyy HH:mm:ss 'GMT'", Locale.US)
+        ).onEach { it.timeZone = TimeZone.getTimeZone("GMT") }
+    }
 
     private fun parseDavDate(s: String?): Long {
         if (s.isNullOrBlank()) return 0L
-        for (f in davDateFormats) {
+        for (f in davDateFormats.get()) {
             try { return f.parse(s.trim())?.time ?: 0L } catch (_: Exception) {}
         }
         return 0L
@@ -490,19 +680,20 @@ object Scanner {
         val body = "<?xml version=\"1.0\" encoding=\"utf-8\"?>" +
             "<propfind xmlns=\"DAV:\"><prop><resourcetype/><getlastmodified/><getcontentlength/></prop></propfind>"
         val req = Request.Builder()
-            .url(dirUrl)
+            .url(normalizeDavUrlForRequest(dirUrl))
             .method("PROPFIND", body.toRequestBody("application/xml; charset=utf-8".toMediaType()))
             .header("Depth", "1")
             .apply { source.basicAuth()?.let { header("Authorization", it) } }
             .build()
         client.newCall(req).execute().use { resp ->
             if (!resp.isSuccessful && resp.code != 207) throw IOException("WebDAV 返回 ${resp.code}")
-            val text = resp.body?.string() ?: return emptyList()
-            return parseMultistatus(source, text)
+            val text = IoCaps.bodyText(resp.body, IoCaps.DAV_MAX)
+                ?: throw IOException("WebDAV 响应过大")
+            return parseMultistatus(source, text, dirUrl)
         }
     }
 
-    private fun parseMultistatus(source: MediaSource, xml: String): List<DavEntry> {
+    private fun parseMultistatus(source: MediaSource, xml: String, dirUrl: String = source.root): List<DavEntry> {
         val base = Uri.parse(source.root)
         val origin = "${base.scheme}://${base.authority}"
         val parser = android.util.Xml.newPullParser().apply {
@@ -527,8 +718,16 @@ object Scanner {
                 }
                 XmlPullParser.END_TAG -> if (parser.name == "response") {
                     val h = href
-                    if (!h.isNullOrBlank()) {
-                        val url = if (h.startsWith("http")) h else origin + h
+                    if (!h.isNullOrBlank() && out.size < MAX_RAW_ITEMS + MAX_DIRS) {
+                        // Relative hrefs (no leading slash) resolve
+                        // against the request dir, scheme case is
+                        // insignificant (TV F13); the same-origin
+                        // gate below still applies to the result.
+                        val url = when {
+                            h.startsWith("http://", true) || h.startsWith("https://", true) -> h
+                            h.startsWith("/") -> origin + h
+                            else -> dirUrl.trimEnd('/') + "/" + h.removePrefix("./")
+                        }
                         // v0.15.99: same-origin gate (audit network
                         // M1). An href pointing at another host is
                         // dropped: follow-up PROPFIND/GET requests
@@ -554,14 +753,20 @@ object Scanner {
         return out
     }
 
-    private fun scanWebDav(source: MediaSource): ScanOutcome {
+    private fun scanWebDav(source: MediaSource, gen: Int): ScanOutcome {
         val client = davClient()
         val raws = mutableListOf<RawVideo>()
         var skipped = 0
         fun norm(u: String) = u.trimEnd('/')
         val rootName = Uri.decode(norm(source.root)).substringAfterLast('/').ifEmpty { source.name }
+        val visited = HashSet<String>()
         fun walk(dirUrl: String, relParent: String, depth: Int) {
-            if (depth > 16) return
+            if (depth > 16 || raws.size >= MAX_RAW_ITEMS) return
+            if (!isCurrent(source.id, gen)) return
+            // Decoded+trimmed form: an href pointing back at a
+            // parent/alias (possibly % encoded differently) is
+            // walked once (bug-hunt C8).
+            if (!visited.add(Uri.decode(norm(dirUrl))) || visited.size > MAX_DIRS) return
             // v0.14 fix ②: same rule as SMB — a subdirectory failure
             // skips that directory only; the root failing fails the
             // source (error stays visible on the Mine page).
@@ -595,7 +800,7 @@ object Scanner {
                 if (e.isDir) {
                     val childRel = if (relParent.isEmpty()) e.name else "$relParent/${e.name}"
                     walk(e.url, childRel, depth + 1)
-                } else if (isVideoName(e.name)) {
+                } else if (isVideoName(e.name) && raws.size < MAX_RAW_ITEMS) {
                     raws += RawVideo(e.name, relParent, e.url, e.modified, e.size)
                 }
             }
@@ -622,8 +827,8 @@ object KindOverrides {
         val map = mutableMapOf<String, String>()
         try {
             val f = java.io.File(context.filesDir, FILE_NAME)
-            if (f.exists()) {
-                val o = JSONObject(f.readText())
+            run {
+                val o = JSONObject(IoCaps.readSidecarText(f) ?: "{}")
                 val keys = o.keys()
                 while (keys.hasNext()) {
                     val k = keys.next()
@@ -640,7 +845,7 @@ object KindOverrides {
         try {
             val o = JSONObject()
             for ((k, v) in ensureLoaded(context)) o.put(k, v)
-            java.io.File(context.filesDir, FILE_NAME).writeText(o.toString())
+            IoCaps.writeTextAtomic(java.io.File(context.filesDir, FILE_NAME), o.toString())
         } catch (_: Exception) { }
     }
 
@@ -652,10 +857,20 @@ object KindOverrides {
         }
 
     /** kind == null clears the override (back to 自动）. */
-    fun set(context: Context, key: String, kind: SourceKind?) {
+    fun set(context: Context, key: String, kind: SourceKind?) =
+        setAll(context, listOf(key), kind)
+
+    /** E5: batch form — one persist for a whole show's episodes
+     * instead of a full file rewrite per episode. */
+    @Synchronized
+    fun setAll(context: Context, keys: List<String>, kind: SourceKind?) {
         val map = ensureLoaded(context)
-        if (kind == null) map.remove(key) else map[key] = kind.name
-        persist(context)
+        var changed = false
+        for (key in keys) {
+            if (kind == null) changed = map.remove(key) != null || changed
+            else if (map[key] != kind.name) { map[key] = kind.name; changed = true }
+        }
+        if (changed) persist(context)
     }
 }
 
@@ -676,8 +891,8 @@ object PosterOverrides {
         val map = mutableMapOf<String, String>()
         try {
             val f = java.io.File(context.filesDir, FILE_NAME)
-            if (f.exists()) {
-                val o = JSONObject(f.readText())
+            run {
+                val o = JSONObject(IoCaps.readSidecarText(f) ?: "{}")
                 val keys = o.keys()
                 while (keys.hasNext()) {
                     val k = keys.next()
@@ -694,7 +909,7 @@ object PosterOverrides {
         try {
             val o = JSONObject()
             for ((k, v) in ensureLoaded(context)) o.put(k, v)
-            java.io.File(context.filesDir, FILE_NAME).writeText(o.toString())
+            IoCaps.writeTextAtomic(java.io.File(context.filesDir, FILE_NAME), o.toString())
         } catch (_: Exception) { }
     }
 
@@ -702,10 +917,19 @@ object PosterOverrides {
         ensureLoaded(context)[key]?.takeIf { it.isNotBlank() }
 
     /** url == null clears the override (back to the automatic chain). */
-    fun set(context: Context, key: String, url: String?) {
+    fun set(context: Context, key: String, url: String?) =
+        setAll(context, listOf(key), url)
+
+    /** E5: batch form, one persist for all keys. */
+    @Synchronized
+    fun setAll(context: Context, keys: List<String>, url: String?) {
         val map = ensureLoaded(context)
-        if (url == null) map.remove(key) else map[key] = url
-        persist(context)
+        var changed = false
+        for (key in keys) {
+            if (url == null) changed = map.remove(key) != null || changed
+            else if (map[key] != url) { map[key] = url; changed = true }
+        }
+        if (changed) persist(context)
     }
 }
 
@@ -726,10 +950,11 @@ object ManualPins {
         val list = mutableListOf<VideoItem>()
         try {
             val f = java.io.File(context.filesDir, FILE_NAME)
-            if (f.exists()) {
-                val arr = JSONArray(f.readText())
+            run {
+                val arr = JSONArray(IoCaps.readSidecarText(f) ?: "[]")
                 for (i in 0 until arr.length()) {
-                    val o = arr.getJSONObject(i)
+                    val o = try { arr.getJSONObject(i) } catch (_: Exception) { continue }
+                    if (o.optString("uri").isEmpty()) continue
                     list += VideoItem(
                         uri = o.getString("uri"),
                         title = o.getString("title"),
@@ -761,7 +986,7 @@ object ManualPins {
                     put("modified", item.modified); put("sourceId", item.sourceId)
                 })
             }
-            java.io.File(context.filesDir, FILE_NAME).writeText(arr.toString())
+            IoCaps.writeTextAtomic(java.io.File(context.filesDir, FILE_NAME), arr.toString())
         } catch (_: Exception) { }
     }
 
@@ -839,8 +1064,8 @@ object HiddenPaths {
         val list = mutableListOf<HiddenPath>()
         try {
             val file = java.io.File(context.filesDir, FILE_NAME)
-            if (file.exists()) {
-                val arr = JSONArray(file.readText())
+            run {
+                val arr = JSONArray(IoCaps.readSidecarText(file) ?: "[]")
                 for (i in 0 until arr.length()) {
                     val o = arr.getJSONObject(i)
                     val prefix = o.optString("prefix")
@@ -870,7 +1095,7 @@ object HiddenPaths {
                     put("file", hp.file)
                 })
             }
-            java.io.File(context.filesDir, FILE_NAME).writeText(arr.toString())
+            IoCaps.writeTextAtomic(java.io.File(context.filesDir, FILE_NAME), arr.toString())
         } catch (_: Exception) { }
     }
 
@@ -1092,7 +1317,11 @@ object LibraryRules {
     fun apply(context: Context, scanned: List<VideoItem>): List<VideoItem> {
         val pins = ManualPins.all(context)
         val pinUris = pins.map { it.uri }.toSet()
-        val merged = scanned.filter { it.uri !in pinUris } + pins
+        // One entry per (sourceId, uri): duplicate rows crash
+        // Lazy containers keyed by uri (bug-hunt C1) and double
+        // every shelf. Pins still shadow same-uri scan results.
+        val merged = (scanned.filter { it.uri !in pinUris } + pins)
+            .distinctBy { it.sourceId + "|" + it.uri }
         val classified = merged.map { item ->
             when (KindOverrides.overrideFor(context, ItemState.key(item))) {
                 SourceKind.MOVIE ->

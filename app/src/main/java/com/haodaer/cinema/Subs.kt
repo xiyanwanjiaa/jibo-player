@@ -431,7 +431,7 @@ object Subs {
         val text = try {
             client.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) return SearchOutcome.Failed("字幕站点返回 ${resp.code}")
-                resp.body?.string() ?: return SearchOutcome.Failed("字幕站点无响应内容")
+                IoCaps.bodyText(resp.body) ?: return SearchOutcome.Failed("字幕站点无响应内容")
             }
         } catch (e: Exception) {
             return SearchOutcome.Failed("字幕站点不可达：${e.message ?: "网络异常"}")
@@ -488,7 +488,7 @@ object Subs {
         val text = try {
             client.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) return DownloadOutcome.Failed("字幕详情获取失败（${resp.code}）")
-                resp.body?.string() ?: return DownloadOutcome.Failed("字幕详情无内容")
+                IoCaps.bodyText(resp.body) ?: return DownloadOutcome.Failed("字幕详情无内容")
             }
         } catch (e: Exception) {
             return DownloadOutcome.Failed("字幕站点不可达：${e.message ?: "网络异常"}")
@@ -574,7 +574,12 @@ object Subs {
             }
         }
         override fun loadForRequest(url: HttpUrl): List<Cookie> =
-            synchronized(store) { store[url.host]?.toList() ?: emptyList() }
+            synchronized(store) {
+                val now = System.currentTimeMillis()
+                store[url.host]?.removeAll { it.expiresAt < now }
+                // Bug-hunt S12: respect domain/path/secure via Cookie.matches
+                store.values.flatten().filter { it.matches(url) }
+            }
     }
 
     private val scrapeClient: OkHttpClient = OkHttpClient.Builder()
@@ -601,7 +606,7 @@ object Subs {
             .build()
         return try {
             scrapeClient.newCall(req).execute().use { resp ->
-                if (resp.isSuccessful) resp.body?.string() else null
+                if (resp.isSuccessful) IoCaps.bodyText(resp.body) else null
             }
         } catch (_: Exception) {
             null
@@ -706,7 +711,7 @@ object Subs {
                     return SearchOutcome.Failed("OpenSubtitles 的 Key 被拒（${resp.code}），到「我的」检查一下填的 Key 对不对")
                 }
                 if (!resp.isSuccessful) return SearchOutcome.Failed("OpenSubtitles 返回 ${resp.code}")
-                resp.body?.string() ?: return SearchOutcome.Failed("OpenSubtitles 无响应内容")
+                IoCaps.bodyText(resp.body) ?: return SearchOutcome.Failed("OpenSubtitles 无响应内容")
             }
         } catch (e: Exception) {
             return SearchOutcome.Failed("OpenSubtitles 不可达：${e.message ?: "网络异常"}（它在境外，家里网络不通时换个源）")
@@ -773,7 +778,7 @@ object Subs {
                 if (!resp.isSuccessful) {
                     return DownloadOutcome.Failed("OpenSubtitles 下载失败（${resp.code}）")
                 }
-                resp.body?.string() ?: return DownloadOutcome.Failed("OpenSubtitles 下载无响应")
+                IoCaps.bodyText(resp.body) ?: return DownloadOutcome.Failed("OpenSubtitles 下载无响应")
             }
         } catch (e: Exception) {
             return DownloadOutcome.Failed("OpenSubtitles 不可达：${e.message ?: "网络异常"}")
@@ -889,7 +894,7 @@ object Subs {
                 if (!resp.isSuccessful) {
                     return DownloadOutcome.Failed("SubHD 下载准备失败（${resp.code}）——它对下载限流，稍后再试或换个源")
                 }
-                resp.body?.string() ?: return DownloadOutcome.Failed("SubHD 下载准备无响应")
+                IoCaps.bodyText(resp.body) ?: return DownloadOutcome.Failed("SubHD 下载准备无响应")
             }
         } catch (e: Exception) {
             return DownloadOutcome.Failed("SubHD 不可达：${e.message ?: "网络异常"}")
@@ -986,22 +991,43 @@ object Subs {
      * returns extracted file names, Chinese-named first. */
     private fun unpackZip(zipFile: File, dir: File): List<String> {
         val extracted = mutableListOf<File>()
+        // Bug-hunt C5: the download is capped at 4MB but a zip can
+        // expand far past that. Single-file / total / entry-count
+        // ceilings, same-name entries keep the first, and any
+        // failure rolls back this run's files instead of leaving
+        // half-written subtitles in the bind dir.
+        var totalBytes = 0L
+        var entries = 0
+        val seenNames = HashSet<String>()
+        var current: File? = null
         try {
             ZipInputStream(zipFile.inputStream().buffered()).use { zis ->
                 var entry = zis.nextEntry
                 while (entry != null) {
+                    if (++entries > 64) throw java.io.IOException("字幕包条目过多")
                     val name = entry.name.substringAfterLast('/').substringAfterLast('\\')
                     val ext = name.substringAfterLast('.', "").lowercase()
-                    if (!entry.isDirectory && mimeFor(ext) != null && name.isNotBlank()) {
+                    if (!entry.isDirectory && mimeFor(ext) != null && name.isNotBlank() &&
+                        seenNames.add(name.lowercase())
+                    ) {
                         val out = File(dir, name)
-                        FileOutputStream(out).use { o -> zis.copyTo(o) }
-                        if (out.length() > 0) extracted += out
+                        current = out
+                        val written = FileOutputStream(out).use { o ->
+                            IoCaps.copyCapped(zis, o, 4L * 1024 * 1024)
+                        }
+                        totalBytes += written
+                        if (totalBytes > 16L * 1024 * 1024) {
+                            throw java.io.IOException("字幕包解压后过大")
+                        }
+                        if (out.length() > 0) extracted += out else out.delete()
                     }
                     zis.closeEntry()
                     entry = zis.nextEntry
                 }
             }
         } catch (_: Exception) {
+            current?.let { if (it !in extracted) try { it.delete() } catch (_: Exception) {} }
+            extracted.forEach { try { it.delete() } catch (_: Exception) {} }
             return emptyList()
         }
         if (extracted.isEmpty()) return emptyList()

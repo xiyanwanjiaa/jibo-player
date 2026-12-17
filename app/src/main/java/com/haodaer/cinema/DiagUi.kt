@@ -194,7 +194,7 @@ fun DiagLogScreen(onBack: () -> Unit) {
         }
     }
 
-    Column(Modifier.fillMaxSize().padding(horizontal = 20.dp)) {
+    Column(Modifier.fillMaxSize().padding(horizontal = pageSidePadding())) {
         Spacer(Modifier.height(16.dp))
         Row {
             Text(

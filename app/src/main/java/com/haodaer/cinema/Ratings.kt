@@ -1,4 +1,6 @@
 package com.haodaer.cinema
+
+import com.haodaer.cinema.core.Prefs
 import com.haodaer.cinema.core.VideoItem
 import com.haodaer.cinema.core.Kind
 
@@ -159,10 +161,14 @@ fun RatingsScreen(
     val entries = remember(items, ratings, favorites, progressAll) {
         ratedEntries(items, ratings, favorites, progressAll)
     }
-    val haoCount = entries.count { it.stars == 5 }
-    val groups = listOf(4, 3, 2, 1).map { s -> s to entries.filter { it.stars == s } }
-        .filter { it.second.isNotEmpty() }
-    Column(Modifier.fillMaxSize().padding(horizontal = 20.dp)) {
+    // Bug-hunt E1: derived groupings ride the same remember as
+    // entries instead of re-filtering on every recomposition.
+    val haoCount = remember(entries) { entries.count { it.stars == 5 } }
+    val groups = remember(entries) {
+        listOf(4, 3, 2, 1).map { s -> s to entries.filter { it.stars == s } }
+            .filter { it.second.isNotEmpty() }
+    }
+    Column(Modifier.fillMaxSize().padding(horizontal = pageSidePadding())) {
         Spacer(Modifier.height(20.dp))
         Text(
             "评分", color = MaterialTheme.colorScheme.onSurface,
@@ -172,7 +178,8 @@ fun RatingsScreen(
         // 夯爆了 hall entry — the whole 5-star tier lives behind this
         // card, never in the group list below.
         Row(
-            Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp))
+            Modifier.fillMaxWidth().tvGlassCard(RoundedCornerShape(16.dp))
+                .tvFocusRing(RoundedCornerShape(16.dp)).clip(RoundedCornerShape(16.dp))
                 .background(MaterialTheme.colorScheme.surface)
                 .clickable { onOpenHao() }
                 .padding(horizontal = 16.dp, vertical = 14.dp),
@@ -208,7 +215,7 @@ fun RatingsScreen(
                 )
                 Spacer(Modifier.height(6.dp))
                 Text(
-                    "去任意一部影片的详情页，点星星给它打分——打过分的电影和单集都会收进这里，五星的进「夯爆了」殿堂。",
+                    if (Prefs.isTv) "去详情页点星星打分，五星进殿堂。" else "去任意一部影片的详情页，点星星给它打分——打过分的电影和单集都会收进这里，五星的进「夯爆了」殿堂。",
                     color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 13.sp
                 )
             }
@@ -227,7 +234,7 @@ fun RatingsScreen(
                     item(span = { GridItemSpan(maxLineSpan) }) {
                         GroupHeader(stars, group.size)
                     }
-                    items(group, key = { it.playItem.uri }) { entry ->
+                    items(group, key = { it.playItem.sourceId + "|" + it.playItem.uri }) { entry ->
                         RatedCell(entry, sources, watchedOv, progressAll, onOpenDetail, onPlay)
                     }
                 }
@@ -262,7 +269,7 @@ fun HaoScreen(
     val entries = remember(items, ratings, favorites, progressAll) {
         ratedEntries(items, ratings, favorites, progressAll).filter { it.stars == 5 }
     }
-    Column(Modifier.fillMaxSize().padding(horizontal = 20.dp)) {
+    Column(Modifier.fillMaxSize().padding(horizontal = pageSidePadding())) {
         Spacer(Modifier.height(16.dp))
         Text(
             "‹ 返回", color = MaterialTheme.colorScheme.primary, fontSize = 17.sp,
@@ -297,7 +304,7 @@ fun HaoScreen(
                 verticalArrangement = Arrangement.spacedBy(16.dp),
                 modifier = Modifier.fillMaxSize()
             ) {
-                items(entries, key = { it.playItem.uri }) { entry ->
+                items(entries, key = { it.playItem.sourceId + "|" + it.playItem.uri }) { entry ->
                     RatedCell(entry, sources, watchedOv, progressAll, onOpenDetail, onPlay)
                 }
                 item(span = { GridItemSpan(maxLineSpan) }) { Spacer(Modifier.height(8.dp)) }

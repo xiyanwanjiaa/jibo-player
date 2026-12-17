@@ -11,14 +11,17 @@ import android.app.Activity
 import android.content.ContextWrapper
 import android.content.Intent
 import android.content.pm.ActivityInfo
+import android.media.AudioManager
 import android.net.Uri
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.combinedClickable
@@ -62,12 +65,15 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.tween
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -99,6 +105,9 @@ internal fun applyTabletOrientation(activity: Activity, tabletMode: Boolean) {
 }
 
 class MainActivity : ComponentActivity() {
+    override fun attachBaseContext(newBase: android.content.Context) {
+        super.attachBaseContext(TvDensity.wrap(newBase))
+    }
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         applyTabletOrientation(this, Prefs.tabletMode(this))
@@ -109,7 +118,8 @@ class MainActivity : ComponentActivity() {
         // v0.16.3: silent update check — one quiet look at the
         // GitHub Releases feed; any hint lives only on the About
         // page, failures vanish without a trace (see UpdateCheck).
-        UpdateCheck.checkAtStartup(this)
+        // TV 专属：TV 独立产品线、私有自用，不查手机版 Release。
+        if (!com.haodaer.cinema.core.Prefs.isTv) UpdateCheck.checkAtStartup(this)
         setContent {
             // v0.9 themes: the whole UI reads MaterialTheme roles; switching
             // the ColorScheme here re-skins every screen at once.
@@ -160,10 +170,159 @@ class MainActivity : ComponentActivity() {
     }
 }
 
+
+/** Bug-hunt C2/C6: the play queue lives in-process; Intents carry
+ * only queueId + epIndex (a thousand-episode queue used to blow the
+ * ~1MB Binder transaction). Bounded to the last few queues so a
+ * long session cannot accumulate them; process death falls back to
+ * the single uri/title/sourceId extras every launch also carries. */
+data class PlayQueueEntry(
+    val uri: String, val title: String, val sizeBytes: Long = 0L,
+    val sourceId: String = ""
+)
+
+object PlayQueueStore {
+    private val queues = LinkedHashMap<String, List<PlayQueueEntry>>()
+    @Synchronized
+    fun put(entries: List<PlayQueueEntry>): String {
+        val id = java.util.UUID.randomUUID().toString()
+        queues[id] = entries.toList()
+        while (queues.size > 4) queues.remove(queues.keys.first())
+        return id
+    }
+    @Synchronized
+    fun get(id: String?): List<PlayQueueEntry>? = id?.let { queues[it] }
+}
+
+/** Attach [entries] to this Intent as queueId only (see above). */
+fun Intent.putPlayQueue(entries: List<PlayQueueEntry>): Intent {
+    putExtra("queueId", PlayQueueStore.put(entries))
+    return this
+}
+
+/** Queue handed to a player page: process store first, legacy
+ * epUris/epTitles/epSizes extras as fallback, else null. */
+fun Intent.playQueueEntries(fallbackSourceId: String): List<PlayQueueEntry>? {
+    PlayQueueStore.get(getStringExtra("queueId"))?.let { if (it.isNotEmpty()) return it }
+    val uris = getStringArrayListExtra("epUris") ?: return null
+    if (uris.isEmpty()) return null
+    val titles = getStringArrayListExtra("epTitles")
+    val sizes = getLongArrayExtra("epSizes")
+    return uris.mapIndexed { i, u ->
+        PlayQueueEntry(u, titles?.getOrNull(i) ?: "", sizes?.getOrNull(i) ?: 0L, fallbackSourceId)
+    }
+}
+
+/** Bug-hunt F5: POST_NOTIFICATIONS (declared in both manifests) is
+ * requested at the moment background play / casting needs the
+ * notification, not at cold start. No-op pre-33 and on TV. */
+fun requestNotificationPermission(activity: Activity) {
+    if (Prefs.isTv) return
+    if (android.os.Build.VERSION.SDK_INT < 33) return
+    try {
+        if (activity.checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) !=
+            android.content.pm.PackageManager.PERMISSION_GRANTED
+        ) {
+            activity.requestPermissions(
+                arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 0x4E54
+            )
+        }
+    } catch (_: Exception) {
+    }
+}
+
+/** Bug-hunt F6: one audio-focus + noisy-route policy for all three
+ * kernels. Transient loss pauses and resumes on gain (only if WE
+ * paused it); permanent loss pauses; duck lowers volume via
+ * [setVolume] when the kernel exposes one, else pauses; unplugging
+ * headphones (AUDIO_BECOMING_NOISY) pauses instead of blasting the
+ * speaker. Call [request] when playback starts, [stop] in onDestroy. */
+class PlayerAudioGuard(
+    private val context: android.content.Context,
+    private val isPlaying: () -> Boolean,
+    private val pause: () -> Unit,
+    private val resume: () -> Unit,
+    private val setVolume: ((Float) -> Unit)? = null
+) {
+    private val audioManager =
+        context.getSystemService(android.content.Context.AUDIO_SERVICE) as? AudioManager
+    private var focusRequest: android.media.AudioFocusRequest? = null
+    private var pausedByFocus = false
+    private var ducked = false
+    private var noisyRegistered = false
+    private val noisyReceiver = object : android.content.BroadcastReceiver() {
+        override fun onReceive(c: android.content.Context?, i: Intent?) {
+            try { if (isPlaying()) pause() } catch (_: Exception) {}
+        }
+    }
+    private val listener = AudioManager.OnAudioFocusChangeListener { change ->
+        try {
+            when (change) {
+                AudioManager.AUDIOFOCUS_LOSS,
+                AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
+                    if (isPlaying()) { pausedByFocus = true; pause() }
+                }
+                AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
+                    if (setVolume != null) { ducked = true; setVolume.invoke(0.2f) }
+                    else if (isPlaying()) { pausedByFocus = true; pause() }
+                }
+                AudioManager.AUDIOFOCUS_GAIN -> {
+                    if (ducked) { ducked = false; setVolume?.invoke(1f) }
+                    if (pausedByFocus) { pausedByFocus = false; resume() }
+                }
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    fun request() {
+        val am = audioManager ?: return
+        try {
+            if (!noisyRegistered) {
+                context.registerReceiver(
+                    noisyReceiver,
+                    android.content.IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY)
+                )
+                noisyRegistered = true
+            }
+            if (focusRequest == null) {
+                focusRequest = android.media.AudioFocusRequest.Builder(
+                    AudioManager.AUDIOFOCUS_GAIN
+                ).setAudioAttributes(
+                    android.media.AudioAttributes.Builder()
+                        .setUsage(android.media.AudioAttributes.USAGE_MEDIA)
+                        .setContentType(android.media.AudioAttributes.CONTENT_TYPE_MOVIE)
+                        .build()
+                ).setOnAudioFocusChangeListener(
+                    listener, android.os.Handler(android.os.Looper.getMainLooper())
+                ).setWillPauseWhenDucked(setVolume == null).build()
+            }
+            am.requestAudioFocus(focusRequest!!)
+        } catch (_: Exception) {
+        }
+    }
+
+    fun stop() {
+        try {
+            if (noisyRegistered) context.unregisterReceiver(noisyReceiver)
+        } catch (_: Exception) {
+        }
+        noisyRegistered = false
+        try {
+            focusRequest?.let { audioManager?.abandonAudioFocusRequest(it) }
+        } catch (_: Exception) {
+        }
+        focusRequest = null
+        pausedByFocus = false
+        ducked = false
+    }
+}
+
 /** [startMs] >= 0 jumps straight there (v0.11 bookmarks); -1 keeps the
  * normal saved-position behaviour. */
 fun play(context: android.content.Context, item: VideoItem, playlist: List<VideoItem> = listOf(item), startMs: Long = -1L) {
-    val idx = playlist.indexOfFirst { it.uri == item.uri }.coerceAtLeast(0)
+    val idx = playlist.indexOfFirst { it.uri == item.uri && it.sourceId == item.sourceId }
+        .takeIf { it >= 0 } ?: playlist.indexOfFirst { it.uri == item.uri }.coerceAtLeast(0)
     // v0.14.3: the single play choke point feeds the diagnostic log.
     DiagLog.log("播放", "发起打开《${item.title}》内核=${when (Prefs.kernel(context)) { 1 -> "IJK"; 2 -> "MPV"; else -> "Exo" }} 队列=${playlist.size}条 第${idx + 1}条")
     // v0.14: kernel dispatch — the SAME extras drive both player
@@ -176,12 +335,12 @@ fun play(context: android.content.Context, item: VideoItem, playlist: List<Video
     }
     val i = Intent(context, target).apply {
         putExtra("uri", item.uri); putExtra("title", item.title); putExtra("sourceId", item.sourceId)
-        putStringArrayListExtra("epUris", ArrayList(playlist.map { it.uri }))
-        putStringArrayListExtra("epTitles", ArrayList(playlist.map { it.title }))
-        // v0.14.6: scanned file sizes ride along so the player pages
-        // can derive an average bitrate (size ÷ duration, labelled
-        // 約） when a container carries no nominal bitrate.
-        putExtra("epSizes", playlist.map { it.sizeBytes }.toLongArray())
+        // Queue (incl. v0.14.6 scanned sizes for the bitrate estimate
+        // and each entry's own sourceId) rides the in-process store;
+        // only its id crosses Binder (bug-hunt C2/C6).
+        putPlayQueue(playlist.map {
+            PlayQueueEntry(it.uri, it.title, it.sizeBytes, it.sourceId)
+        })
         putExtra("epIndex", idx)
         putExtra("isEpisode", item.kind == Kind.EPISODE)
         putExtra("startMs", startMs)
@@ -201,9 +360,7 @@ fun playBench(context: android.content.Context, item: VideoItem, kernel: Int, st
     }
     val i = Intent(context, target).apply {
         putExtra("uri", item.uri); putExtra("title", item.title); putExtra("sourceId", item.sourceId)
-        putStringArrayListExtra("epUris", arrayListOf(item.uri))
-        putStringArrayListExtra("epTitles", arrayListOf(item.title))
-        putExtra("epSizes", longArrayOf(item.sizeBytes))
+        putPlayQueue(listOf(PlayQueueEntry(item.uri, item.title, item.sizeBytes, item.sourceId)))
         putExtra("epIndex", 0)
         putExtra("isEpisode", item.kind == Kind.EPISODE)
         putExtra("startMs", startMs)
@@ -241,18 +398,51 @@ private val JiboNavTabs = listOf(
  * 60dp icon-only rail; STACKED never reaches here (top strip). */
 @Composable
 private fun JiboNavRail(form: WideForm, selected: Int, onSelect: (Int) -> Unit) {
-    val labelled = form == WideForm.FULL
+    // TV 版（0.1.3-tv，用户反馈只有图标看不懂）：恒带文字标签，
+    // 不随 form 退化成纯图标轨。
+    val labelled = form == WideForm.FULL || com.haodaer.cinema.core.Prefs.isTv
+    val railFocus = remember { FocusRequester() }
+    // TV: land initial focus on the selected tab instead of nowhere
+    // (bug-hunt F4); phone/tablet touch flow untouched.
+    LaunchedEffect(Unit) {
+        if (com.haodaer.cinema.core.Prefs.isTv) {
+            try { railFocus.requestFocus() } catch (_: Exception) {}
+        }
+    }
     Column(
         Modifier.width(navRailWidth(form)).fillMaxHeight()
             .background(MaterialTheme.colorScheme.surface)
-            .padding(vertical = 12.dp),
+            // TV overscan safe area (bug-hunt F8): keep the rail's
+            // cards off the very edge old TVs crop.
+            .padding(
+                start = if (com.haodaer.cinema.core.Prefs.isTv) 28.dp else 0.dp,
+                top = 12.dp, bottom = 12.dp
+            ),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(6.dp)
     ) {
         JiboNavTabs.forEachIndexed { idx, t ->
             val interaction = remember { androidx.compose.foundation.interaction.MutableInteractionSource() }
+            val focused by interaction.collectIsFocusedAsState()
+            val isTv = com.haodaer.cinema.core.Prefs.isTv
+            // TV 导航项玻璃卡（0.1.3-tv 用户定）：卡面 78% 不透明＋
+            // 1dp 白高光边＋主题色柔和阴影，只叠一层、无实时模糊；
+            // 焦点态主题色填充。手机/平板保持原样。
+            val cardShape = RoundedCornerShape(14.dp)
+            val glass = if (isTv) Modifier
+                .shadow(8.dp, cardShape,
+                    ambientColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.35f),
+                    spotColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.45f))
+                .clip(cardShape)
+                .background(
+                    if (focused) MaterialTheme.colorScheme.primary
+                    else MaterialTheme.colorScheme.surface.copy(alpha = 0.78f)
+                )
+                .border(1.dp, Color.White.copy(alpha = 0.18f), cardShape)
+            else Modifier.clip(RoundedCornerShape(12.dp))
             Column(
-                Modifier.width(if (labelled) 68.dp else 48.dp).clip(RoundedCornerShape(12.dp))
+                Modifier.width(if (labelled) 72.dp else 48.dp).tvFocusRing(cardShape).then(glass)
+                    .then(if (idx == selected) Modifier.focusRequester(railFocus) else Modifier)
                     .clickable(
                         interactionSource = interaction,
                         indication = null
@@ -268,7 +458,7 @@ private fun JiboNavRail(form: WideForm, selected: Int, onSelect: (Int) -> Unit) 
                 ) {
                     Icon(
                         t.icon, contentDescription = t.label,
-                        tint = if (selected == idx) Color.White else t.color,
+                        tint = if (selected == idx || focused) Color.White else t.color,
                         modifier = Modifier.size(20.dp)
                     )
                 }
@@ -276,8 +466,14 @@ private fun JiboNavRail(form: WideForm, selected: Int, onSelect: (Int) -> Unit) 
                     Spacer(Modifier.height(3.dp))
                     Text(
                         t.label,
-                        color = if (selected == idx) t.color else t.color.copy(alpha = 0.55f),
-                        fontSize = 12.sp
+                        // 焦点/选中亮字（onSurface），未选标签色不压暗到看不清。
+                        color = if (focused && com.haodaer.cinema.core.Prefs.isTv)
+                            MaterialTheme.colorScheme.onPrimary
+                        else if (selected == idx)
+                            MaterialTheme.colorScheme.onSurface
+                        else t.color.copy(alpha = 0.9f),
+                        fontSize = if (com.haodaer.cinema.core.Prefs.isTv) 13.sp else 12.sp,
+                        fontWeight = if (focused || selected == idx) FontWeight.Bold else FontWeight.Normal
                     )
                 }
             }
@@ -490,7 +686,7 @@ fun CinemaRoot(onThemeSelected: (Int) -> Unit) {
         for (s in list) {
             if (s.type == SourceType.SMB && s.user.isNotEmpty()) {
                 parseSmbRoot(s.root)?.let { r ->
-                    SmbCreds.remember(context, r.host, r.share, s.user, s.pass)
+                    SmbCreds.remember(context, r.host, r.share, s.user, s.pass, r.port)
                 }
             }
         }
@@ -542,7 +738,10 @@ fun CinemaRoot(onThemeSelected: (Int) -> Unit) {
         var usr = user
         var pwd = pass
         if (usr.isEmpty() && parsed.host != null) {
-            SmbCreds.lookup(context, parsed.host!!, null)
+            SmbCreds.lookup(
+                context, parsed.host!!, null,
+                parseSmbRoot(url)?.port ?: if (parsed.port > 0) parsed.port else 445
+            )
                 ?.let { usr = it.first; pwd = it.second }
         }
         val pathLabel = Uri.decode(parsed.path.orEmpty()).trim('/')
@@ -585,7 +784,7 @@ fun CinemaRoot(onThemeSelected: (Int) -> Unit) {
                         all += outcome.items
                         skippedTotal += outcome.skippedDirs
                     } catch (e: Exception) {
-                        errs[s.id] = if (s.type == SourceType.SMB) SmbErrors.display(e)
+                        errs[s.id] = if (s.type == SourceType.SMB) SmbErrors.display(e, userName = s.user)
                                      else e.message ?: "连接失败"
                     }
                 }
@@ -678,13 +877,41 @@ fun CinemaRoot(onThemeSelected: (Int) -> Unit) {
 
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
         if (uri != null) {
-            try {
+            val granted = try {
                 context.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            } catch (_: Exception) {}
+                true
+            } catch (_: Exception) {
+                false
+            }
+            if (!granted) {
+                // Persistable grant failed: adding the source would
+                // scan empty forever with no explanation.
+                Toast.makeText(
+                    context,
+                    "没拿到这个文件夹的长期读取授权，源未添加。换个文件夹或用 SMB/WebDAV 添加",
+                    Toast.LENGTH_LONG
+                ).show()
+                return@rememberLauncherForActivityResult
+            }
             persist(sources + MediaSource(
                 Sources.newId(), SourceType.LOCAL, "本地文件夹", uri.toString(),
                 kind = pendingLocalKind
             ))
+        }
+    }
+
+    // Bug-hunt TV C1: boxes without DocumentsUI throw
+    // ActivityNotFoundException on launch — degrade with a hint
+    // toward SMB/WebDAV/扫码 instead of crashing.
+    fun launchPicker() {
+        try {
+            picker.launch(null)
+        } catch (_: Exception) {
+            Toast.makeText(
+                context,
+                "这台设备没有系统文件选择器，请用 SMB / WebDAV 或手机扫码添加源",
+                Toast.LENGTH_LONG
+            ).show()
         }
     }
 
@@ -706,6 +933,32 @@ fun CinemaRoot(onThemeSelected: (Int) -> Unit) {
         tutorialOpen = false
         browseSource = null
         showBrowser = false
+    }
+
+    // Bug-hunt TV F1: Back closes one layer at a time (dialogs own
+    // their own back via Dialog; BrowseScreen keeps its handler and
+    // ranks inside this one as the innermost content). Root tabs
+    // fall through to the system (exit).
+    val anyOverlay = kindMenu != null || showAddChooser || showManualDialog ||
+        showSmbDialog || showDavDialog || showBrowser || browseSource != null ||
+        detail != null || searchOpen || aboutOpen || diagOpen ||
+        tutorialOpen || haoOpen
+    BackHandler(enabled = anyOverlay) {
+        when {
+            kindMenu != null -> kindMenu = null
+            showManualDialog -> showManualDialog = false
+            showSmbDialog -> showSmbDialog = false
+            showDavDialog -> showDavDialog = false
+            showAddChooser -> showAddChooser = false
+            showBrowser -> showBrowser = false
+            browseSource != null -> browseSource = null
+            detail != null -> detail = null
+            searchOpen -> searchOpen = false
+            aboutOpen -> aboutOpen = false
+            diagOpen -> diagOpen = false
+            tutorialOpen -> tutorialOpen = false
+            haoOpen -> haoOpen = false
+        }
     }
 
     Scaffold(
@@ -958,10 +1211,11 @@ fun CinemaRoot(onThemeSelected: (Int) -> Unit) {
                         Prefs.setDeviceSourceEnabled(context, v)
                         deviceEnabled = v
                     },
-                    onAddLocal = { pendingLocalKind = SourceKind.AUTO; picker.launch(null) },
+                    onAddLocal = { pendingLocalKind = SourceKind.AUTO; launchPicker() },
                     onAddSmb = { addKindDefault = SourceKind.AUTO; showSmbDialog = true },
                     onAddDav = { addKindDefault = SourceKind.AUTO; showDavDialog = true },
                     onBrowseNetwork = { addKindDefault = SourceKind.AUTO; showBrowser = true },
+                    onAddSource = { s -> persist(sources + s) },
                     onBrowseSource = { browseSource = it },
                     onChangeKind = { s, k -> persist(sources.map { if (it.id == s.id) it.copy(kind = k) else it }) },
                     onDelete = { s ->
@@ -982,11 +1236,16 @@ fun CinemaRoot(onThemeSelected: (Int) -> Unit) {
                         // delete takes the on-disk folder (sample
                         // clip included) with the source entry.
                         // Real sources never touch user files.
-                        if (s.id == "test-folder") {
+                        // Only the genuine app-owned test folder is
+                        // deleted from disk; a forged/restored
+                        // test-folder pointing elsewhere loses just
+                        // its source entry (bug-hunt S1/D1).
+                        val safeTestFolder = Sources.isSafeTestFolder(context, s)
+                        if (safeTestFolder) {
                             try { File(s.root).deleteRecursively() } catch (_: Exception) { }
                         }
                         persist(sources.filter { it.id != s.id })
-                        if (s.id == "test-folder") {
+                        if (safeTestFolder) {
                             Toast.makeText(context, "测试文件夹已删除", Toast.LENGTH_SHORT).show()
                         }
                         if (removedPins > 0) {
@@ -1042,7 +1301,7 @@ fun CinemaRoot(onThemeSelected: (Int) -> Unit) {
             defaultKind = addKindDefault,
             sources = allSources,
             onDismiss = { showAddChooser = false },
-            onLocal = { showAddChooser = false; picker.launch(null) },
+            onLocal = { showAddChooser = false; launchPicker() },
             onNetwork = { showAddChooser = false; showBrowser = true },
             onSmb = { showAddChooser = false; showSmbDialog = true },
             onDav = { showAddChooser = false; showDavDialog = true },
@@ -1162,7 +1421,8 @@ fun TonalButton(
 ) {
     Button(
         onClick = onClick,
-        modifier = modifier,
+        // TV 遥控焦点环（橙边+微放大），手机触摸不触发。
+        modifier = if (Prefs.isTv) modifier.tvFocusRing(CircleShape) else modifier,
         colors = ButtonDefaults.buttonColors(
             containerColor = MaterialTheme.colorScheme.secondaryContainer,
             contentColor = MaterialTheme.colorScheme.onSecondaryContainer

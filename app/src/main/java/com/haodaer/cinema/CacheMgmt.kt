@@ -75,18 +75,19 @@ object CacheMgmt {
                 }
                 if (!moved) {
                     new.mkdirs()
+                    var allMoved = true
                     old.listFiles()?.forEach { f ->
                         val target = File(new, f.name)
                         if (!target.exists()) {
-                            try {
-                                f.renameTo(target)
-                            } catch (_: Exception) {
-                            }
+                            val ok = try { f.renameTo(target) } catch (_: Exception) { false }
+                            if (!ok) allMoved = false
                         }
                     }
-                    try {
-                        old.deleteRecursively()
-                    } catch (_: Exception) {
+                    // E6: only remove the old home when everything
+                    // actually moved; a failed rename used to be
+                    // followed by deleteRecursively losing posters.
+                    if (allMoved) {
+                        try { old.deleteRecursively() } catch (_: Exception) {}
                     }
                 }
                 DiagLog.log("系统", "封面缓存已迁入私有目录：${old.name}")
@@ -160,11 +161,34 @@ object CacheMgmt {
             val coilSize = try {
                 Coil.imageLoader(context).diskCache?.size ?: 0L
             } catch (_: Exception) { 0L }
-            var coversSize = dirSize(CoverArt.dir(context))
+            // E6: subs/meta get the same budget discipline (LRU by
+            // mtime) instead of growing without bound; stale .part
+            // temp files from crashed writers are swept.
+            trimDirToBudget(subsDir(context), capBytes)
+            trimDirToBudget(metaDir(context), capBytes)
             val budget = (capBytes - coilSize).coerceAtLeast(0L)
-            if (coversSize <= budget) return
             val dir = CoverArt.dir(context)
-            val files = dir.listFiles()?.filter { it.isFile } ?: return
+            val now = System.currentTimeMillis()
+            val files = dir.listFiles()?.filter { f ->
+                if (!f.isFile) return@filter false
+                // Memo JSON (show_miss/hits/ids) is bookkeeping, not
+                // an image unit — never LRU-evict it. Fresh .part
+                // files may be mid-write; only stale ones go.
+                when {
+                    f.name.endsWith(".json") -> false
+                    f.name.contains(".part-") -> {
+                        if (now - f.lastModified() > 60 * 60 * 1000L) {
+                            try { f.delete() } catch (_: Exception) {}
+                        }
+                        false
+                    }
+                    else -> true
+                }
+            } ?: return
+            // Budget counts evictable image bytes only; exempt
+            // memo/part files must not force evicting every poster.
+            var coversSize = files.sumOf { it.length() }
+            if (coversSize <= budget) return
             // Unit key = the 32-hex cache key prefix of the file name.
             val units = files.groupBy { it.name.take(32) }
                 .map { (_, fs) ->
@@ -186,6 +210,26 @@ object CacheMgmt {
             }
         } catch (_: Exception) {
             // Cache trimming must never break the caller (scan/UI).
+        }
+    }
+
+    /** LRU-trim a flat cache dir to [budget] bytes, oldest first.
+     * JSON bookkeeping files are exempt (same rule as covers). */
+    private fun trimDirToBudget(dir: File, budget: Long) {
+        try {
+            if (!dir.exists()) return
+            var size = dirSize(dir)
+            if (size <= budget) return
+            // Recursive: subs binds live in per-video subdirs.
+            val files = dir.walkTopDown().maxDepth(4)
+                .filter { it.isFile && !it.name.endsWith(".json") }
+                .sortedBy { it.lastModified() }.toList()
+            for (f in files) {
+                if (size <= budget) break
+                val len = f.length()
+                if (try { f.delete() } catch (_: Exception) { false }) size -= len
+            }
+        } catch (_: Exception) {
         }
     }
 

@@ -27,8 +27,76 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
+
+
+/**
+ * Bug-hunt F12 / TV F24 (parse side): a stored root may carry an
+ * unencoded share/path (space, #, ?, %, CJK) from hand-typed or
+ * backup-restored sources; Uri.parse would truncate at #/? and
+ * mis-split segments. Encode each path segment, preserving
+ * existing %XX escapes. Host/port/userinfo are left untouched.
+ */
+private fun encodePathSegment(seg: String, encodeQuestion: Boolean): String {
+    val sb = StringBuilder(seg.length)
+    var i = 0
+    while (i < seg.length) {
+        val c = seg[i]
+        when {
+            // Preserve an existing %XX escape verbatim.
+            c == '%' && i + 2 < seg.length &&
+                seg[i + 1].isDigitOrHex() && seg[i + 2].isDigitOrHex() -> {
+                sb.append(seg, i, i + 3); i += 3
+            }
+            c == ' ' || c == '#' || c == '%' || c.code > 127 || c.code < 32 ||
+                (encodeQuestion && c == '?') -> {
+                sb.append(Uri.encode(c.toString())); i++
+            }
+            else -> { sb.append(c); i++ }
+        }
+    }
+    return sb.toString()
+}
+
+private fun Char.isDigitOrHex(): Boolean =
+    this in '0'..'9' || this in 'a'..'f' || this in 'A'..'F'
+
+internal fun normalizeSmbRoot(root: String): String {
+    val t = root.trim()
+    val schemeEnd = t.indexOf("://")
+    if (schemeEnd < 0) return t
+    val rest = t.substring(schemeEnd + 3)
+    val slash = rest.indexOf('/')
+    if (slash < 0) return t
+    val authority = rest.substring(0, slash)
+    val path = rest.substring(slash + 1)
+    if (path.isEmpty()) return t
+    val enc = path.split('/').joinToString("/") { encodePathSegment(it, true) }
+    return t.substring(0, schemeEnd + 3) + authority + "/" + enc
+}
+
+/** Same idea for WebDAV URLs: encode spaces/CJK/# in the path so
+ * OkHttp does not reject or truncate a hand-typed address. Query
+ * strings (rare on a DAV root) are preserved verbatim. */
+internal fun normalizeDavUrlForRequest(url: String): String {
+    val t = url.trim()
+    val schemeEnd = t.indexOf("://")
+    if (schemeEnd < 0) return t
+    val rest = t.substring(schemeEnd + 3)
+    val slash = rest.indexOf('/')
+    if (slash < 0) return t
+    val authority = rest.substring(0, slash)
+    var path = rest.substring(slash)
+    var query = ""
+    val q = path.indexOf('?')
+    if (q >= 0) { query = path.substring(q); path = path.substring(0, q) }
+    val enc = path.split('/').joinToString("/") { encodePathSegment(it, false) }
+    return t.substring(0, schemeEnd + 3) + authority + enc + query
+}
 
 /** One authenticated SMB session bound to a single share. Close when done. */
 class SmbSession(
@@ -58,7 +126,7 @@ object SmbNet {
         java.util.Collections.synchronizedSet(mutableSetOf<String>())
 
     fun openShare(source: MediaSource, shareOverride: String? = null): SmbSession {
-        val root = parseSmbRoot(source.root) ?: throw IOException("SMB 地址不完整")
+        val root = parseSmbRoot(normalizeSmbRoot(source.root)) ?: throw IOException("SMB 地址不完整")
         return openShareParams(root.host, root.port, shareOverride ?: root.share, source.user, source.pass)
     }
 
@@ -118,7 +186,7 @@ object SmbNet {
             // v0.14.6: an interrupted / credit-starved connect is
             // CONTENTION, not a stage failure — file it under 争用 in
             // the log so it stops crying AUTH wolf.
-            val info = SmbErrors.info(e, shareName, stage)
+            val info = SmbErrors.info(e, shareName, stage, userName = user)
             val stageLabel = if (SmbErrors.isContention(e)) "争用" else stage.toString()
             DiagLog.log("SMB", "连接失败 $host/$shareName 阶段=$stageLabel $info")
             return SmbConnectException(stage, info, e)
@@ -143,6 +211,7 @@ object SmbNet {
                 ?: throw IOException("无法打开共享 $shareName")
         } catch (e: Exception) {
             try { session.close() } catch (_: Exception) {}
+            try { connection.close() } catch (_: Exception) {}
             throw fail(SmbStage.SHARE, e)
         }
         if (loggedSuccessKeys.add("$host/$shareName")) {
@@ -265,7 +334,29 @@ object DavDiscovery {
         }
     }
 
-    suspend fun scan(prefix: String): List<DavCandidate> = withContext(Dispatchers.IO) {
+    // TV F19 (Smb side): opening the add-WebDAV dialog used to
+    // re-sweep the whole /24 every time, uncancellable. Results
+    // are cached briefly and concurrent scans single-flight;
+    // cancellation is checked between probes.
+    private val scanMutex = kotlinx.coroutines.sync.Mutex()
+    @Volatile private var cachedScan: Triple<String, Long, List<DavCandidate>>? = null
+    private const val SCAN_CACHE_MS = 120_000L
+
+    suspend fun scan(prefix: String): List<DavCandidate> {
+        cachedScan?.let { (p, at, r) ->
+            if (p == prefix && System.currentTimeMillis() - at < SCAN_CACHE_MS) return r
+        }
+        return scanMutex.withLock {
+            cachedScan?.let { (p, at, r) ->
+                if (p == prefix && System.currentTimeMillis() - at < SCAN_CACHE_MS) return r
+            }
+            val out = scanUncached(prefix)
+            cachedScan = Triple(prefix, System.currentTimeMillis(), out)
+            out
+        }
+    }
+
+    private suspend fun scanUncached(prefix: String): List<DavCandidate> = withContext(Dispatchers.IO) {
         // v0.15.66: the scan is fully logged — v0.15.64/65 shipped
         // it silent, which left the first field verdict (user's
         // router on :6086 not found) undiagnosable from the log.
@@ -280,6 +371,7 @@ object DavDiscovery {
                     sem.withPermit {
                         val ip = "$prefix$i"
                         for (port in PORTS) {
+                            if (!currentCoroutineContext().isActive) return@withPermit
                             if (!tcpOpen(ip, port)) continue
                             probeOpenCount.incrementAndGet()
                             val hit = probeDav(ip, port)
@@ -343,7 +435,7 @@ object DavDiscovery {
                         shape.append("OPT $scheme$path=${resp.code}${if (dav != null) "+DAV" else ""} ")
                         if (dav != null) {
                             DiagLog.log("WebDAV", "探测 $ip:$port → 命中 $base${pathSuffix(path)}（OPTIONS）")
-                            return DavCandidate(base + pathSuffix(path), "$ip:$port" + pathLabel(path))
+                            return candidate(base, path, ip, port, scheme)
                         }
                     }
                 } catch (e: Exception) {
@@ -364,7 +456,7 @@ object DavDiscovery {
                         shape.append("PF $scheme$path=${resp.code}${if (dav != null) "+DAV" else ""}${if (auth != null) "+AUTH" else ""} ")
                         if (resp.code == 207 || dav != null || (resp.code == 401 && auth != null)) {
                             DiagLog.log("WebDAV", "探测 $ip:$port → 命中 $base${pathSuffix(path)}（PROPFIND ${resp.code}）")
-                            return DavCandidate(base + pathSuffix(path), "$ip:$port" + pathLabel(path))
+                            return candidate(base, path, ip, port, scheme)
                         }
                     }
                 } catch (e: Exception) {
@@ -375,6 +467,35 @@ object DavDiscovery {
         }
         DiagLog.log("WebDAV", "探测 $ip:$port → 未命中（$shape）")
         return null
+    }
+
+    /**
+     * Bug-hunt F13: the probe trusts any cert, the real connection
+     * does not. An https hit whose cert fails strict validation is
+     * labelled self-signed so the user is not promised a source
+     * that then refuses to connect.
+     */
+    private fun candidate(base: String, path: String, ip: String, port: Int, scheme: String): DavCandidate {
+        var label = "$ip:$port" + pathLabel(path)
+        if (scheme == "https" && !strictTlsOk(base)) {
+            label += "（自签证书，添加后可能连不上；可改用 http 或给 NAS 换正式证书）"
+            DiagLog.log("WebDAV", "探测 $ip:$port 为自签证书，正式连接可能被证书校验拒绝")
+        }
+        return DavCandidate(base + pathSuffix(path), label)
+    }
+
+    private fun strictTlsOk(base: String): Boolean = try {
+        val req = okhttp3.Request.Builder().url(base)
+            .method("OPTIONS", null).build()
+        strictClient.newCall(req).execute().use { true }
+    } catch (_: Exception) { false }
+
+    private val strictClient: okhttp3.OkHttpClient by lazy {
+        okhttp3.OkHttpClient.Builder()
+            .connectTimeout(900, java.util.concurrent.TimeUnit.MILLISECONDS)
+            .readTimeout(900, java.util.concurrent.TimeUnit.MILLISECONDS)
+            .followRedirects(false)
+            .build()
     }
 
     private fun pathSuffix(path: String): String = if (path == "/") "" else path
@@ -446,6 +567,7 @@ class SmbBufferedReader(
     @Synchronized
     fun readAt(position: Long, buffer: ByteArray, offset: Int, length: Int): Int {
         if (length == 0) return 0
+        if (position < 0) throw IOException("负偏移读取")
         if (position >= size) return -1
         var done = 0
         try {
@@ -507,7 +629,12 @@ class SmbBufferedReader(
         }
         if (off == 0) return null
         val block = if (off == want) data else data.copyOf(off)
-        cache[idx] = block
+        // Bug-hunt F16 / TV F10: a short block (transient NAS
+        // hiccup, still-growing file) must not be cached as if
+        // complete — later reads in its tail would hit avail<=0
+        // and report EOF forever. Serve it once, refetch next time.
+        // The true final block (start+off == size) is complete.
+        if (off == want || start + off >= size) cache[idx] = block
         return block
     }
 }
@@ -625,28 +752,64 @@ internal fun openSmbFile(
  */
 class SmbDataSourceFactory(private val source: MediaSource) : DataSource.Factory {
 
-    private class Shared(val session: SmbSession) { var refs = 0 }
+    private class Shared {
+        val future = java.util.concurrent.CompletableFuture<SmbSession>()
+        var refs = 0
+        var connecting = false
+    }
 
     private val lock = Any()
     private val shared = HashMap<String, Shared>()
 
     internal fun acquire(shareName: String): SmbSession {
-        synchronized(lock) {
-            val sh = shared.getOrPut(shareName) { Shared(SmbNet.openShare(source, shareName)) }
-            sh.refs++
-            return sh.session
+        val (sh, creator) = synchronized(lock) {
+            val e = shared.getOrPut(shareName) { Shared() }
+            e.refs++
+            val c = !e.connecting && !e.future.isDone
+            if (c) e.connecting = true
+            e to c
+        }
+        if (creator) {
+            // Bug-hunt F16 / TV F10: the staged SMB handshake runs
+            // OUTSIDE the lock — it can take tens of seconds and
+            // used to block every release/acquire behind it.
+            try {
+                sh.future.complete(SmbNet.openShare(source, shareName))
+            } catch (e: Exception) {
+                synchronized(lock) {
+                    if (shared[shareName] === sh) shared.remove(shareName)
+                }
+                sh.future.completeExceptionally(e)
+            }
+        }
+        return try {
+            sh.future.get()
+        } catch (e: Exception) {
+            // Failed connect: drop this caller's ref so a later
+            // acquire retries cleanly instead of joining a corpse.
+            synchronized(lock) {
+                sh.refs--
+                if (sh.refs <= 0 && shared[shareName] === sh) shared.remove(shareName)
+            }
+            val cause = (e as? java.util.concurrent.ExecutionException)?.cause ?: e
+            throw if (cause is IOException) cause else IOException(cause)
         }
     }
 
     internal fun release(shareName: String) {
+        var toClose: SmbSession? = null
         synchronized(lock) {
             val sh = shared[shareName] ?: return
             sh.refs--
             if (sh.refs <= 0) {
                 shared.remove(shareName)
-                try { sh.session.close() } catch (_: Exception) {}
+                if (sh.future.isDone && !sh.future.isCompletedExceptionally) {
+                    toClose = try { sh.future.get() } catch (_: Exception) { null }
+                }
             }
         }
+        // Close outside the lock: session teardown talks to the NAS.
+        try { toClose?.close() } catch (_: Exception) {}
     }
 
     override fun createDataSource(): DataSource = SmbDataSource(source, this)

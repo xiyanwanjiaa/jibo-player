@@ -18,6 +18,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import com.haodaer.cinema.core.Prefs
 
 /**
  * The wide-layout kit behind 平板模式 (tablet mode).
@@ -82,8 +83,9 @@ fun wideForm(tablet: Boolean, widthDp: Int): WideForm = when {
 
 /** Shell nav rail width (0 in STACKED — the top strip serves). */
 fun navRailWidth(form: WideForm): Dp = when (form) {
+    // TV 轨 84dp：图标下恒带文字标签（用户反馈纯图标看不懂）。
     WideForm.FULL -> 84.dp
-    WideForm.COMPACT -> 60.dp
+    WideForm.COMPACT -> if (Prefs.isTv) 84.dp else 60.dp
     WideForm.STACKED -> 0.dp
 }
 
@@ -105,7 +107,8 @@ fun detailRailWidth(available: Dp): Dp =
 
 /** Reading-column cap for the text pages, per form. */
 fun contentCap(form: WideForm): Dp = when (form) {
-    WideForm.FULL -> 840.dp
+    // TV 文字页栏宽 960dp（1280 画布下不显空，单行仍可读）。
+    WideForm.FULL -> if (Prefs.isTv) 960.dp else 840.dp
     WideForm.COMPACT -> 680.dp
     WideForm.STACKED -> 840.dp // >= any stacked width: fills, like the phone
 }
@@ -120,10 +123,12 @@ fun contentCap(form: WideForm): Dp = when (form) {
 fun posterGridCells(tablet: Boolean, form: WideForm = WideForm.FULL): GridCells =
     if (!tablet) GridCells.Fixed(3)
     else GridCells.Adaptive(
-        minSize = when (form) {
-            WideForm.FULL -> 118.dp
-            WideForm.COMPACT -> 108.dp
-            WideForm.STACKED -> 100.dp
+        minSize = when {
+            // TV 海报格 100dp：1280 画布约 10 列，一屏多露两列。
+            Prefs.isTv -> 100.dp
+            form == WideForm.FULL -> 118.dp
+            form == WideForm.COMPACT -> 108.dp
+            else -> 100.dp
         }
     )
 
@@ -191,3 +196,6 @@ fun SettingsPane(nav: @Composable () -> Unit, content: @Composable () -> Unit) {
         Box(Modifier.weight(1f).fillMaxHeight()) { content() }
     }
 }
+
+/** 页面左右安全边距：TV 40dp（1280 画布的 3.1%），手机/平板 20dp。 */
+fun pageSidePadding(): Dp = if (Prefs.isTv) 40.dp else 20.dp

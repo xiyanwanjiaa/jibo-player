@@ -28,6 +28,10 @@ object PlaybackActivityTracker {
 class CinemaApp : Application(), ImageLoaderFactory {
     override fun onCreate() {
         super.onCreate()
+        // TV 版（:tv 模块，包名 .tv 后缀）：进程一启动就置位，
+        // 播放器 Activity 被系统单独恢复时也成立。手机版包名
+        // 不带后缀，恒 false。口径见 Prefs.isTv。
+        Prefs.isTv = packageName.endsWith(".tv")
         // v0.12.1: record uncaught exceptions for next-launch diagnosis.
         CrashLog.install(this)
         // v0.14.3: diagnostic log session header (snapshot + 启动）.

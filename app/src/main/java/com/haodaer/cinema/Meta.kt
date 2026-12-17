@@ -70,8 +70,26 @@ object Meta {
 
     private fun dir(context: Context): File = File(context.filesDir, "meta").apply { mkdirs() }
 
-    private fun cacheFile(context: Context, doubanId: String): File =
-        File(dir(context), "$doubanId.json")
+    /** S10: cache ids are file names. A doubanId/tmdb key can
+     * arrive from restored state (ItemState, tmdbmap.json), so an
+     * id containing "../" must never reach File(dir, "$id.json")
+     * — bust() would delete, writeCache() would overwrite,
+     * sidecars outside meta/. Only the shapes this app mints are
+     * valid: bare Douban digits, or tmdb-(movie|tv)-<digits>. */
+    private val VALID_ID = Regex("\\d{1,12}|tmdb-(movie|tv)-\\d{1,12}")
+
+    fun isValidMetaId(id: String?): Boolean =
+        id != null && id.matches(VALID_ID)
+
+    private fun cacheFile(context: Context, doubanId: String): File? {
+        if (!isValidMetaId(doubanId)) return null
+        val d = dir(context)
+        val f = File(d, "$doubanId.json")
+        // Belt and braces: canonical parent must be the meta dir.
+        return try {
+            if (f.canonicalFile.parentFile == d.canonicalFile) f else null
+        } catch (_: Exception) { null }
+    }
 
     // ---------- read-only cache access (sorting, badges; never network) ----------
 
@@ -115,6 +133,7 @@ object Meta {
 
     @Synchronized
     private fun rememberTmdbId(context: Context, itemKey: String, tmdbId: String) {
+        if (!isValidMetaId(tmdbId)) return
         val m = loadTmdbMap(context)
         m[itemKey] = tmdbId
         try {
@@ -139,7 +158,10 @@ object Meta {
                     // Pre-0.14.19 maps stored bare numbers; those
                     // entries are dropped (a re-search re-heals).
                     val v = o.optString(k, "")
-                    if (v.startsWith("tmdb-")) m[k] = v
+                    // S10: only well-formed tmdb keys survive —
+                    // a restored tmdbmap must not smuggle a
+                    // path-traversal cache name.
+                    if (isValidMetaId(v) && v.startsWith("tmdb-")) m[k] = v
                 }
             }
         } catch (_: Exception) { }
@@ -158,10 +180,10 @@ object Meta {
             val key = ItemState.key(item)
             tmdbIdFor(context, key)?.let { tid ->
                 forgetTmdbId(context, key)
-                try { cacheFile(context, tid).delete() } catch (_: Exception) { }
+                try { cacheFile(context, tid)?.delete() } catch (_: Exception) { }
             }
             ItemState.doubanId(context, key)?.let { did ->
-                try { cacheFile(context, did).delete() } catch (_: Exception) { }
+                try { cacheFile(context, did)?.delete() } catch (_: Exception) { }
                 ItemState.clearDoubanId(context, key)
             }
         } catch (_: Exception) { }
@@ -232,7 +254,7 @@ object Meta {
     fun cachedRating(context: Context, item: VideoItem): Double? = cached(context, item)?.rating
 
     private fun readCache(context: Context, doubanId: String): TitleMeta? {
-        val f = cacheFile(context, doubanId)
+        val f = cacheFile(context, doubanId) ?: return null
         if (!f.isFile) return null
         return try {
             parseStored(JSONObject(f.readText()), doubanId)
@@ -250,7 +272,11 @@ object Meta {
      */
     suspend fun load(context: Context, item: VideoItem): TitleMeta? = withContext(Dispatchers.IO) {
         if (CoverArt.isUnmatchable(item)) return@withContext null
+        // S10: a stored id that is not a plain subject id (forged
+        // via restored state) is treated as no id at all — it must
+        // not reach the rexxar URL path or the cache file name.
         var id = ItemState.doubanId(context, ItemState.key(item))
+            ?.takeIf { isValidMetaId(it) && !it.startsWith("tmdb-") }
         if (id == null) {
             // v0.15.86: show-level reuse — a sibling episode may
             // already have pinned this show's Douban id (poster
@@ -259,6 +285,7 @@ object Meta {
             // per-episode suggest ladder only runs when neither
             // memo answers.
             id = CoverArt.showDoubanId(context, item)
+                ?.takeIf { isValidMetaId(it) && !it.startsWith("tmdb-") }
             if (id != null) {
                 ItemState.setDoubanId(context, ItemState.key(item), id!!)
             }
@@ -270,7 +297,7 @@ object Meta {
         val negHit = metaMissed(context, missKey)
         if (id == null && !negHit && !CoverArt.showMissed(context, item)) {
             val hit = try { CoverArt.doubanMatch(item) } catch (_: Exception) { null }
-            if (hit != null) {
+            if (hit != null && isValidMetaId(hit.id) && !hit.id.startsWith("tmdb-")) {
                 id = hit.id
                 ItemState.setDoubanId(context, ItemState.key(item), hit.id)
                 CoverArt.noteShowDoubanId(context, item, hit.id)
@@ -318,6 +345,7 @@ object Meta {
     // ---------- rexxar fetch & parse ----------
 
     private fun fetchRexxar(doubanId: String, isTv: Boolean): TitleMeta? {
+        if (!isValidMetaId(doubanId) || doubanId.startsWith("tmdb-")) return null
         // The suggest "type" field is unreliable (a TV series can come
         // back labelled "movie"), so try the kind's own path first and
         // fall back to the other one on any miss.
@@ -565,7 +593,7 @@ object Meta {
             o.put("countries", JSONArray(meta.countries))
             meta.durationText?.let { o.put("durationText", it) }
             o.put("source", meta.source)
-            cacheFile(context, meta.doubanId).writeText(o.toString())
+            cacheFile(context, meta.doubanId)?.writeText(o.toString())
         } catch (_: Exception) {
             // Cache write failure only costs a refetch next time.
         }

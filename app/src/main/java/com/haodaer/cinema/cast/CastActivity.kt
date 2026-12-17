@@ -1,6 +1,8 @@
 package com.haodaer.cinema.cast
 
 import android.content.Context
+import com.haodaer.cinema.TvDensity
+import com.haodaer.cinema.pageSidePadding
 import android.content.Intent
 import android.os.Bundle
 import android.widget.Toast
@@ -66,6 +68,9 @@ import kotlinx.coroutines.launch
  * position back to the player page for local resume).
  */
 class CastActivity : ComponentActivity() {
+    override fun attachBaseContext(newBase: Context) {
+        super.attachBaseContext(TvDensity.wrap(newBase))
+    }
 
     companion object {
         private const val EXTRA_URI = "cast_uri"
@@ -143,7 +148,7 @@ private fun CastPicker(
         searched = true
     }
 
-    Column(Modifier.wideContentMax(tablet).padding(horizontal = 20.dp)) {
+    Column(Modifier.wideContentMax(tablet).padding(horizontal = pageSidePadding())) {
         Spacer(Modifier.height(12.dp))
         Row(verticalAlignment = Alignment.CenterVertically) {
             IconButton(onClick = onClose) {
@@ -270,7 +275,7 @@ private fun CastController(session: CastUiState, onClose: () -> Unit) {
         session.transport == "STOPPED" -> "电视端已停止"
         else -> session.transport
     }
-    Column(Modifier.wideContentMax(tablet).padding(horizontal = 20.dp)) {
+    Column(Modifier.wideContentMax(tablet).padding(horizontal = pageSidePadding())) {
         Spacer(Modifier.height(12.dp))
         Row(verticalAlignment = Alignment.CenterVertically) {
             IconButton(onClick = onClose) {

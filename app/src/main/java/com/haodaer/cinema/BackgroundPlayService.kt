@@ -93,10 +93,19 @@ class BackgroundPlayService : Service() {
             .setContentIntent(contentIntent)
             .setOngoing(true)
             .build()
-        if (Build.VERSION.SDK_INT >= 29) {
-            startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK)
-        } else {
-            startForeground(NOTIFICATION_ID, notification)
+        // Bug-hunt C13: startForeground itself can throw under
+        // Android 12+/14 background/type restrictions; the caller's
+        // catch only covers startForegroundService. Degrade to no
+        // keep-alive instead of crashing the process.
+        try {
+            if (Build.VERSION.SDK_INT >= 29) {
+                startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK)
+            } else {
+                startForeground(NOTIFICATION_ID, notification)
+            }
+        } catch (e: Exception) {
+            com.haodaer.cinema.core.DiagLog.log("后台播放", "前台服务启动被系统拒绝：${e.javaClass.simpleName}")
+            stopSelf()
         }
         return START_NOT_STICKY
     }

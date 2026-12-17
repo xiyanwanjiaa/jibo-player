@@ -26,7 +26,12 @@ class SmbConnectException(val stage: SmbStage, val info: SmbErrorInfo, cause: Th
  */
 object SmbErrors {
 
-    fun info(e: Throwable, shareName: String? = null, stage: SmbStage? = null): SmbErrorInfo {
+    // v1.13 (r23 C2): [userName] is the account the attempt used
+    // (blank = guest). Wording only — the SMB read chain is untouched.
+    fun info(
+        e: Throwable, shareName: String? = null, stage: SmbStage? = null,
+        userName: String? = null
+    ): SmbErrorInfo {
         // Already diagnosed upstream (staged connect) — pass through untouched.
         var t: Throwable? = e
         while (t != null) {
@@ -67,7 +72,15 @@ object SmbErrors {
                 "账号或密码不对，服务器拒绝登录。请检查用户名和密码（注意大小写），并确认这个账号在设备上存在、没有被禁用。"
             // Authenticated (or not) but not allowed on this share.
             has("access_denied", "c0000022") ->
-                "账号或密码不对，或者该账号无权访问这个共享。请检查账号密码，并到设备的共享设置里确认已给这个账号开了访问权限。"
+                // v1.13 (r23 C2): guest + access_denied is exactly the
+                // Win11 24H2+ shape — Pro/Enterprise/Education block
+                // guest fallback and require signing, so an empty
+                // account can never get in; point at a real Windows
+                // account instead of only "check the password".
+                if (userName.isNullOrBlank())
+                    "服务器拒绝了访客访问（这次没填账号，是以访客身份连的）。如果对方是 Windows 11 24H2 或更新的电脑：新版系统默认封堵访客、要求签名，空账号连不上——请填那台电脑真实的 Windows 账号和密码再连。如果对方是 NAS/路由器，请检查共享设置里是否允许访客访问，或同样填一个有权限的账号。"
+                else
+                    "账号或密码不对，或者该账号无权访问这个共享。请检查账号密码，并到设备的共享设置里确认已给这个账号开了访问权限。"
             // Protocol mismatch: device speaks only SMB1, or SMB2/3 disabled.
             has("not_supported", "c00000bb", "negotiat", "dialect", "smb1") ->
                 "设备的 SMB 协议不兼容：它可能只支持 SMB1，或没有开启 SMB2/3。请去设备的共享/SMB 设置里开启 SMB2/3（或把最低 SMB 版本调到 SMB2）后再试。"
@@ -130,8 +143,11 @@ object SmbErrors {
     }
 
     /** One-string form for places that show a single line/block of text (scan error summary). */
-    fun display(e: Throwable, shareName: String? = null, stage: SmbStage? = null): String {
-        val i = info(e, shareName, stage)
+    fun display(
+        e: Throwable, shareName: String? = null, stage: SmbStage? = null,
+        userName: String? = null
+    ): String {
+        val i = info(e, shareName, stage, userName)
         return if (i.raw.isNullOrBlank()) i.main else i.main + "\n（原始信息：" + i.raw + "）"
     }
 }

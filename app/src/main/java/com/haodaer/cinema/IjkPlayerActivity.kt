@@ -100,6 +100,9 @@ import tv.danmaku.ijk.media.player.misc.ITrackInfo
  * matches the Exo page, power records included (shared store).
  */
 class IjkPlayerActivity : ComponentActivity(), ModalHudHost {
+    override fun attachBaseContext(newBase: android.content.Context) {
+        super.attachBaseContext(TvDensity.wrap(newBase))
+    }
 
     companion object {
         @Volatile
@@ -113,6 +116,10 @@ class IjkPlayerActivity : ComponentActivity(), ModalHudHost {
     // v0.14.6: scanned file sizes aligned with playlist (0 = unknown),
     // for the size ÷ duration bitrate derivation.
     private var epSizes: List<Long> = emptyList()
+    private var epSourceIds: List<String> = emptyList()
+    private var prefAppliedIndex = -1
+    private var audioGuard: PlayerAudioGuard? = null
+    private var lastControlFocus: View? = null
     private var index = 0
     private var sourceId = ""
     private var isEpisode = false
@@ -176,7 +183,7 @@ class IjkPlayerActivity : ComponentActivity(), ModalHudHost {
         RootReader.maybeProbe(this)
         benchBanner = TextView(this).apply {
             setTextColor(0xFFFFFFFF.toInt())
-            textSize = 13f
+            textSize = if (Prefs.isTv) 15f else 13f
             setPadding(dp(12), dp(7), dp(12), dp(7))
             setBackgroundColor(0xD92C3E50.toInt())
             val lp = LinearLayout.LayoutParams(
@@ -473,15 +480,18 @@ class IjkPlayerActivity : ComponentActivity(), ModalHudHost {
         val firstTitle = intent.getStringExtra("title") ?: ""
         sourceId = intent.getStringExtra("sourceId") ?: ""
         isEpisode = intent.getBooleanExtra("isEpisode", false)
-        val epUris = intent.getStringArrayListExtra("epUris")
-        val epTitles = intent.getStringArrayListExtra("epTitles")
-        epSizes = intent.getLongArrayExtra("epSizes")?.toList() ?: emptyList()
-        playlist = if (!epUris.isNullOrEmpty()) {
-            epUris.mapIndexed { i, u -> u to (epTitles?.getOrNull(i) ?: "") }
+        val handed = intent.playQueueEntries(sourceId)
+        if (!handed.isNullOrEmpty()) {
+            playlist = handed.map { it.uri to it.title }
+            epSizes = handed.map { it.sizeBytes }
+            epSourceIds = handed.map { it.sourceId.ifBlank { sourceId } }
         } else {
-            listOf(firstUri to firstTitle)
+            playlist = listOf(firstUri to firstTitle)
+            epSizes = listOf(0L)
+            epSourceIds = listOf(sourceId)
         }
         index = intent.getIntExtra("epIndex", 0).coerceIn(0, playlist.lastIndex)
+        sourceId = epSourceIds.getOrNull(index)?.ifBlank { sourceId } ?: sourceId
         DiagLog.log("播放", "打开《$firstTitle》内核=IJK 队列=${playlist.size}条 第${index + 1}条")
         pendingSeekMs = intent.getLongExtra("startMs", -1L)
         source = Sources.find(this, sourceId)
@@ -492,13 +502,23 @@ class IjkPlayerActivity : ComponentActivity(), ModalHudHost {
         nightLevel = Prefs.nightMode(this)
         resetItemPower()
 
-        requestedOrientation = if (Prefs.playerLandscape(this))
+        // TV 砍竖屏：恒固定横屏，不读偏好、不跟传感器。
+        requestedOrientation = if (Prefs.isTv)
+            ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
+        else if (Prefs.playerLandscape(this))
             ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
         else
             ActivityInfo.SCREEN_ORIENTATION_SENSOR
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
 
         buildUi()
+        audioGuard = PlayerAudioGuard(
+            this,
+            isPlaying = { player?.isPlaying == true },
+            pause = { try { player?.pause() } catch (_: Exception) {} },
+            resume = { try { player?.start() } catch (_: Exception) {} },
+            setVolume = { v -> try { player?.setVolume(v, v) } catch (_: Exception) {} }
+        )
         applyNight()
         // v0.14.4 play lock: the back key is part of the lock (same
         // contract as the Exo page) — while locked it only explains
@@ -562,10 +582,11 @@ class IjkPlayerActivity : ComponentActivity(), ModalHudHost {
         TextView(this).apply {
             this.text = text
             setTextColor(Color.WHITE)
-            textSize = 13f
+            textSize = if (Prefs.isTv) 15f else 13f
             setPadding(dp(12), dp(7), dp(12), dp(7))
             background = flatBg(0xB33A4249.toInt(), 16f)
             setOnClickListener { onClick() }
+            tvFocusable()
         }
 
     /** v0.15.24: a top-bar pill with a left icon — the quick
@@ -600,7 +621,7 @@ class IjkPlayerActivity : ComponentActivity(), ModalHudHost {
             // its text label under the icon, tab-bar style.
             text = desc
             setTextColor(Color.WHITE)
-            textSize = 11f
+            textSize = if (Prefs.isTv) 13f else 11f
             gravity = Gravity.CENTER
             setPadding(dp(12), dp(6), dp(12), dp(6))
             background = flatBg(0xB33A4249.toInt(), 16f)
@@ -615,6 +636,7 @@ class IjkPlayerActivity : ComponentActivity(), ModalHudHost {
             } catch (_: Exception) {
             }
             setOnClickListener { onClick() }
+            tvFocusable()
         }
 
     private fun buildUi() {
@@ -736,7 +758,7 @@ class IjkPlayerActivity : ComponentActivity(), ModalHudHost {
         val topRow = LinearLayout(this)
         topRow.orientation = LinearLayout.HORIZONTAL
         topRow.gravity = Gravity.CENTER_VERTICAL
-        topRow.setPadding(dp(10), dp(8), dp(10), dp(4))
+        topRow.setPadding(dp(if (Prefs.isTv) 40 else 10), dp(if (Prefs.isTv) 24 else 8), dp(if (Prefs.isTv) 40 else 10), dp(4))
         val backBtn = quickChip(R.drawable.ic_jibo_back, "返回") { finish() }
         titleText = TextView(this).apply {
             setTextColor(Color.WHITE)
@@ -798,7 +820,7 @@ class IjkPlayerActivity : ComponentActivity(), ModalHudHost {
         val iconRow = LinearLayout(this)
         iconRow.orientation = LinearLayout.HORIZONTAL
         iconRow.gravity = Gravity.START or Gravity.CENTER_VERTICAL
-        iconRow.setPadding(dp(10), dp(4), dp(10), dp(4))
+        iconRow.setPadding(dp(if (Prefs.isTv) 40 else 10), dp(4), dp(if (Prefs.isTv) 40 else 10), dp(4))
         fun addIcon(v: TextView, first: Boolean = false) {
             iconRow.addView(v, LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
@@ -809,7 +831,7 @@ class IjkPlayerActivity : ComponentActivity(), ModalHudHost {
         // not lock). The icon carries the same listeners.
         val lockIcon = iconBtn(R.drawable.ic_jibo_lock, "锁定") { toast("长按锁定屏幕") }
         lockIcon.setOnLongClickListener { lockControls(); true }
-        addIcon(lockIcon, first = true)
+        if (!Prefs.isTv) addIcon(lockIcon, first = true) // TV 无锁定语义，藏
         addIcon(iconBtn(R.drawable.ic_jibo_perf, "性能") { togglePerfHud() }.also { perfChipRef = it })
         addIcon(iconBtn(R.drawable.ic_jibo_power, "耗电") { togglePowerRecording() }.also { powerChipRef = it })
         iconRow.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f))
@@ -825,13 +847,14 @@ class IjkPlayerActivity : ComponentActivity(), ModalHudHost {
         val bottomRow = LinearLayout(this)
         bottomRow.orientation = LinearLayout.HORIZONTAL
         bottomRow.gravity = Gravity.CENTER_VERTICAL
-        bottomRow.setPadding(dp(10), dp(2), dp(10), dp(10))
+        bottomRow.setPadding(dp(if (Prefs.isTv) 40 else 10), dp(2), dp(if (Prefs.isTv) 40 else 10), dp(if (Prefs.isTv) 24 else 10))
         prevBtn = chipBtn("⏮") { stepItem(-1) }
         playBtn = chipBtn("⏸") { togglePlay() }
         nextBtn = chipBtn("⏭") { stepItem(1) }
         posText = TextView(this).apply { setTextColor(Color.WHITE); textSize = 12.5f }
         durText = TextView(this).apply { setTextColor(0xFFB9C2CC.toInt()); textSize = 12.5f }
         seekBar = SeekBar(this)
+        seekBar.tvFocusable(8f)
         seekBar.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
             override fun onProgressChanged(sb: SeekBar?, progress: Int, fromUser: Boolean) {
                 if (fromUser) posText.text = fmtTime(progress.toLong())
@@ -1722,6 +1745,12 @@ class IjkPlayerActivity : ComponentActivity(), ModalHudHost {
     // ---------------------------------------------------------------
 
     private fun openCurrent() {
+        // Per-entry source follows the item (bug-hunt F11).
+        epSourceIds.getOrNull(index)?.takeIf { it.isNotBlank() }?.let { sid ->
+            sourceId = sid
+            source = Sources.find(this, sid) ?: source
+        }
+        prefAppliedIndex = -1
         releasePlayer()
         disarmIjkOpenDeadline()
         ijkOpenTimeoutShown = false
@@ -1797,6 +1826,66 @@ class IjkPlayerActivity : ComponentActivity(), ModalHudHost {
         updateStepButtons()
     }
 
+
+    /** Bug-hunt F1: per-item memory shared with Exo via ItemState —
+     * speed + audio/subtitle language (ids are kernel-specific, so
+     * language is the cross-kernel key; Exo keeps its exact id). */
+    private fun applyItemPref() {
+        val p = player ?: return
+        val pref = ItemState.getPref(this, ItemState.key(sourceId, currentUri())) ?: return
+        try {
+            pref.speed?.let { sp ->
+                val idx = SPEEDS.indices.minByOrNull { kotlin.math.abs(SPEEDS[it] - sp) } ?: 3
+                speedIdx = idx
+                speedChipRef?.text = speedLabel()
+            }
+            val infos = try { p.trackInfo ?: emptyArray() } catch (_: Exception) { emptyArray() }
+            fun pick(types: List<Int>, lang: String?): Int? {
+                if (lang.isNullOrBlank()) return null
+                return infos.withIndex().firstOrNull {
+                    it.value.trackType in types &&
+                        it.value.language?.lowercase()?.startsWith(lang.lowercase()) == true
+                }?.index
+            }
+            pick(listOf(ITrackInfo.MEDIA_TRACK_TYPE_AUDIO), pref.audioLang)?.let { p.selectTrack(it) }
+            if (pref.subOff) {
+                infos.withIndex().filter { it.value.trackType in listOf(ITrackInfo.MEDIA_TRACK_TYPE_TIMEDTEXT, ITrackInfo.MEDIA_TRACK_TYPE_SUBTITLE) }
+                    .forEach { try { p.deselectTrack(it.index) } catch (_: Exception) {} }
+            } else {
+                pick(listOf(ITrackInfo.MEDIA_TRACK_TYPE_TIMEDTEXT, ITrackInfo.MEDIA_TRACK_TYPE_SUBTITLE), pref.subLang)?.let { p.selectTrack(it) }
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun snapshotItemPref() {
+        val p = player ?: return
+        if (!prepared || prefAppliedIndex != index) return
+        try {
+            val infos = try { p.trackInfo ?: emptyArray() } catch (_: Exception) { emptyArray() }
+            fun selectedLang(types: List<Int>): String? {
+                for (t in types) {
+                    val sel = try { p.getSelectedTrack(t) } catch (_: Exception) { -1 }
+                    val info = infos.getOrNull(sel)
+                    if (info != null && info.trackType in types) return info.language
+                }
+                return null
+            }
+            val hasSub = infos.any { it.trackType in listOf(ITrackInfo.MEDIA_TRACK_TYPE_TIMEDTEXT, ITrackInfo.MEDIA_TRACK_TYPE_SUBTITLE) }
+            val subLang = selectedLang(listOf(ITrackInfo.MEDIA_TRACK_TYPE_TIMEDTEXT, ITrackInfo.MEDIA_TRACK_TYPE_SUBTITLE))
+            val old = ItemState.getPref(this, ItemState.key(sourceId, currentUri()))
+            ItemState.setPref(
+                this, ItemState.key(sourceId, currentUri()),
+                ItemPref(
+                    old?.audioId, selectedLang(listOf(ITrackInfo.MEDIA_TRACK_TYPE_AUDIO)) ?: old?.audioLang,
+                    old?.subId, subLang ?: old?.subLang,
+                    hasSub && subLang == null, SPEEDS[speedIdx]
+                )
+            )
+        } catch (_: Exception) {
+        }
+    }
+
     private fun onPrepared(mp: IMediaPlayer) {
         // v0.15.99: stale-instance guard (audit kernels M2) — a
         // prepared callback delivered after releasePlayer() must
@@ -1825,7 +1914,10 @@ class IjkPlayerActivity : ComponentActivity(), ModalHudHost {
             isEpisode && skipIntro > 0 && dur > skipIntro * 1000L + 30_000 ->
                 mp.seekTo(skipIntro * 1000L)
         }
+        applyItemPref()
+        prefAppliedIndex = index
         if (speedIdx != 3) (mp as? IjkMediaPlayer)?.setSpeed(SPEEDS[speedIdx])
+        audioGuard?.request()
         mp.start()
         playBtn.text = "⏸"
         scheduleHide()
@@ -1881,6 +1973,7 @@ class IjkPlayerActivity : ComponentActivity(), ModalHudHost {
     }
 
     private fun goToItem(target: Int) {
+        snapshotItemPref()
         saveProgress()
         clearAbRepeat() // v0.14.4: A-B range never crosses items
         resetItemPower() // v0.14.4: per-item power row restarts
@@ -1944,6 +2037,7 @@ class IjkPlayerActivity : ComponentActivity(), ModalHudHost {
             playBtn.text = "▶"
             saveProgress()
         } else {
+            audioGuard?.request()
             p.start()
             playBtn.text = "⏸"
             scheduleHide()
@@ -2012,9 +2106,10 @@ class IjkPlayerActivity : ComponentActivity(), ModalHudHost {
             currentUri(), currentTitle(),
             if (finished) dur else pos, dur, System.currentTimeMillis()
         )
-        lifecycleScope.launch(Dispatchers.IO) {
-            AppDb.get(this@IjkPlayerActivity).progressDao().upsert(e)
-        }
+        val appCtx = applicationContext
+        Thread {
+            try { kotlinx.coroutines.runBlocking { AppDb.get(appCtx).progressDao().upsert(e) } } catch (_: Exception) {}
+        }.start()
     }
 
     private fun scheduleTick() {
@@ -2047,7 +2142,7 @@ class IjkPlayerActivity : ComponentActivity(), ModalHudHost {
             } catch (_: Exception) {
             }
         }
-        if (++saveTick % 10 == 0) saveProgress() // every ~5 s
+        if (++saveTick % 10 == 0) { saveProgress(); snapshotItemPref() } // every ~5 s
         val wantWifi = Prefs.wifiLockEnabled(this) &&
             (currentUri().startsWith("http") || currentUri().startsWith("cinema-smb://")) &&
             p.isPlaying
@@ -2086,6 +2181,8 @@ class IjkPlayerActivity : ComponentActivity(), ModalHudHost {
     }
 
     private fun switchKernel(target: Int) {
+        snapshotItemPref()
+        saveProgress()
         val pos = try { player?.currentPosition ?: 0L } catch (_: Exception) { 0L }
         val cls = if (target == 0) PlayerActivity::class.java
             else MpvPlayerActivity::class.java
@@ -2093,9 +2190,9 @@ class IjkPlayerActivity : ComponentActivity(), ModalHudHost {
             putExtra("uri", currentUri())
             putExtra("title", currentTitle())
             putExtra("sourceId", sourceId)
-            putStringArrayListExtra("epUris", ArrayList(playlist.map { it.first }))
-            putStringArrayListExtra("epTitles", ArrayList(playlist.map { it.second }))
-            putExtra("epSizes", epSizes.toLongArray())
+            putPlayQueue(playlist.mapIndexed { i, e ->
+                PlayQueueEntry(e.first, e.second, epSizes.getOrNull(i) ?: 0L, epSourceIds.getOrNull(i) ?: sourceId)
+            })
             putExtra("epIndex", index)
             putExtra("isEpisode", isEpisode)
             putExtra("startMs", if (pos > 0) pos else pendingSeekMs)
@@ -2162,7 +2259,9 @@ class IjkPlayerActivity : ComponentActivity(), ModalHudHost {
             minOf((resources.displayMetrics.widthPixels * 0.88f).toInt(), dp(560)),
             ViewGroup.LayoutParams.WRAP_CONTENT
         )
-        for ((icon, label, run) in rows) {
+        // TV 藏手机专属：截图/后台/画中画（遥控点了没意义）。
+        val visibleRows = if (Prefs.isTv) rows.filter { it.first !in setOf(R.drawable.ic_jibo_camera, R.drawable.ic_jibo_bg, R.drawable.ic_jibo_pip) } else rows
+        for ((icon, label, run) in visibleRows) {
             val tv = iconBtn(icon, label()) { }
             tv.setOnClickListener { v -> dlg.dismiss(); run(v) }
             val lp = GridLayout.LayoutParams(
@@ -2175,6 +2274,7 @@ class IjkPlayerActivity : ComponentActivity(), ModalHudHost {
         }
         trackModal(dlg)
         dlg.show()
+        if (Prefs.isTv) grid.getChildAt(0)?.requestFocus()
         scheduleHide()
     }
 
@@ -2371,8 +2471,10 @@ class IjkPlayerActivity : ComponentActivity(), ModalHudHost {
     }
 
     private fun toggleBackgroundPlay() {
+        if (Prefs.isTv) { toast("TV 版不支持后台播放"); return }
         bgPlayOn = !bgPlayOn
         if (bgPlayOn) {
+            requestNotificationPermission(this)
             BackgroundPlayService.start(this, currentTitle(), IjkPlayerActivity::class.java)
             bgServiceStarted = true
             toast("后台播放已开，退出界面继续放声音")
@@ -2873,6 +2975,7 @@ class IjkPlayerActivity : ComponentActivity(), ModalHudHost {
             } else {
                 p.selectTrack(entries[which - 1].index)
             }
+            snapshotItemPref()
         }
     }
 
@@ -3184,9 +3287,9 @@ class IjkPlayerActivity : ComponentActivity(), ModalHudHost {
                             putExtra("uri", currentUri())
                             putExtra("title", currentTitle())
                             putExtra("sourceId", sourceId)
-                            putStringArrayListExtra("epUris", ArrayList(playlist.map { it.first }))
-                            putStringArrayListExtra("epTitles", ArrayList(playlist.map { it.second }))
-                            putExtra("epSizes", epSizes.toLongArray())
+                            putPlayQueue(playlist.mapIndexed { i, e ->
+                                PlayQueueEntry(e.first, e.second, epSizes.getOrNull(i) ?: 0L, epSourceIds.getOrNull(i) ?: sourceId)
+                            })
                             putExtra("epIndex", index)
                             putExtra("isEpisode", isEpisode)
                             putExtra("startMs", if (pos > 0) pos else pendingSeekMs)
@@ -3246,9 +3349,9 @@ class IjkPlayerActivity : ComponentActivity(), ModalHudHost {
                         putExtra("uri", currentUri())
                         putExtra("title", currentTitle())
                         putExtra("sourceId", sourceId)
-                        putStringArrayListExtra("epUris", ArrayList(playlist.map { it.first }))
-                        putStringArrayListExtra("epTitles", ArrayList(playlist.map { it.second }))
-                        putExtra("epSizes", epSizes.toLongArray())
+                        putPlayQueue(playlist.mapIndexed { i, e ->
+                            PlayQueueEntry(e.first, e.second, epSizes.getOrNull(i) ?: 0L, epSourceIds.getOrNull(i) ?: sourceId)
+                        })
                         putExtra("epIndex", index)
                         putExtra("isEpisode", isEpisode)
                         putExtra("startMs", pos)
@@ -3264,8 +3367,93 @@ class IjkPlayerActivity : ComponentActivity(), ModalHudHost {
     // Controls visibility + gestures (comparable to the Exo page)
     // ---------------------------------------------------------------
 
-    private val hideRunnable = Runnable {
-        if (player?.isPlaying == true) controls.visibility = View.GONE
+    private val hideRunnable: Runnable = object : Runnable { override fun run() {
+        if (player?.isPlaying == true) {
+            // Bug-hunt TV F3: don't hide under remote navigation.
+            val f = currentFocus
+            var inside = false
+            var cur: View? = f
+            while (cur != null) {
+                if (::controls.isInitialized && cur === controls) { inside = true; break }
+                cur = cur.parent as? View
+            }
+            if (Prefs.isTv && inside && f?.visibility == View.VISIBLE) {
+                lastControlFocus = f
+                handler.postDelayed(this, 3_500)
+            } else {
+                if (f != null) lastControlFocus = f
+                controls.visibility = View.GONE
+            }
+        }
+    } }
+
+
+    /** TV 遥控（0.1.7-tv，形态参考 TVBox/ApexDrama 只学形态）：
+     * 控制条藏着时方向键/确认/菜单键先唤出并落焦播放键；
+     * 显示时方向键走系统焦点遍历（芯片已 tvFocusable）；
+     * 媒体播放键直接暂停/继续。手机版不拦截。 */
+    override fun dispatchKeyEvent(event: android.view.KeyEvent): Boolean {
+        if (Prefs.isTv && event.action == android.view.KeyEvent.ACTION_DOWN) {
+            when (event.keyCode) {
+                android.view.KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE,
+                android.view.KeyEvent.KEYCODE_MEDIA_PLAY,
+                android.view.KeyEvent.KEYCODE_MEDIA_PAUSE -> { togglePlay(); showControls(); return true }
+                android.view.KeyEvent.KEYCODE_MENU -> {
+                    if (controlsLocked) {
+                        controlsLocked = false
+                        unlockBtn.visibility = View.GONE
+                        showControls()
+                        toast("已解锁")
+                        return true
+                    }
+                    if (::controls.isInitialized && controls.visibility == View.VISIBLE) {
+                        currentFocus?.let { lastControlFocus = it }
+                        controls.visibility = View.GONE
+                        handler.removeCallbacks(hideRunnable)
+                    } else {
+                        showControls()
+                        (lastControlFocus?.takeIf { it.visibility == View.VISIBLE }
+                            ?: if (::playBtn.isInitialized) playBtn else null)?.requestFocus()
+                    }
+                    return true
+                }
+                android.view.KeyEvent.KEYCODE_DPAD_LEFT, android.view.KeyEvent.KEYCODE_DPAD_RIGHT,
+                android.view.KeyEvent.KEYCODE_DPAD_UP, android.view.KeyEvent.KEYCODE_DPAD_DOWN,
+                android.view.KeyEvent.KEYCODE_DPAD_CENTER, android.view.KeyEvent.KEYCODE_ENTER -> {
+                    if (controlsLocked) {
+                        unlockBtn.visibility = View.VISIBLE
+                        unlockBtn.tvFocusable()
+                        unlockBtn.requestFocus()
+                        if (event.repeatCount > 0 &&
+                            (event.keyCode == android.view.KeyEvent.KEYCODE_DPAD_CENTER ||
+                             event.keyCode == android.view.KeyEvent.KEYCODE_ENTER)
+                        ) {
+                            controlsLocked = false
+                            unlockBtn.visibility = View.GONE
+                            showControls()
+                            toast("已解锁")
+                        }
+                        return true
+                    }
+                    if (::controls.isInitialized && controls.visibility != View.VISIBLE) {
+                        showControls()
+                        (lastControlFocus?.takeIf { it.visibility == View.VISIBLE }
+                            ?: if (::playBtn.isInitialized) playBtn else null)?.requestFocus()
+                        return true
+                    }
+                    scheduleHide()
+                    // 进度条聚焦时左右键快退/快进 10 秒（TVBox 形态）。
+                    if (::seekBar.isInitialized && currentFocus == seekBar &&
+                        (event.keyCode == android.view.KeyEvent.KEYCODE_DPAD_LEFT ||
+                         event.keyCode == android.view.KeyEvent.KEYCODE_DPAD_RIGHT)) {
+                        val delta = if (event.keyCode == android.view.KeyEvent.KEYCODE_DPAD_LEFT) -10_000L else 10_000L
+                        player?.let { it.seekTo((it.currentPosition + delta).coerceAtLeast(0L)) }
+                        return true
+                    }
+                }
+            }
+        }
+        return super.dispatchKeyEvent(event)
     }
 
     private fun showControls() {
@@ -3435,6 +3623,7 @@ class IjkPlayerActivity : ComponentActivity(), ModalHudHost {
     private var inPip = false
 
     private fun enterPip() {
+        if (Prefs.isTv) return // TV: no PiP (F17)
         val p = player ?: return
         try {
             val w = p.videoWidth
@@ -3459,7 +3648,7 @@ class IjkPlayerActivity : ComponentActivity(), ModalHudHost {
 
     override fun onUserLeaveHint() {
         super.onUserLeaveHint()
-        if (Prefs.pipEnabled(this) && Prefs.autoPipEnabled(this) && !inPip && !bgPlayOn) {
+        if (!Prefs.isTv && Prefs.pipEnabled(this) && Prefs.autoPipEnabled(this) && !inPip && !bgPlayOn) {
             val playing = try { player?.isPlaying == true } catch (_: Exception) { false }
             if (playing) enterPip()
         }
@@ -3481,6 +3670,7 @@ class IjkPlayerActivity : ComponentActivity(), ModalHudHost {
 
     override fun onPause() {
         super.onPause()
+        snapshotItemPref()
         saveProgress()
         try {
             // v0.14: entering PiP also passes through onPause — the
@@ -3503,8 +3693,11 @@ class IjkPlayerActivity : ComponentActivity(), ModalHudHost {
         GpuBoost.release(this) // v0.15.4: hand the GPU governor back
         destroyed = true
         disarmIjkOpenDeadline() // v0.14.9: never leak the opening count
-        handler.removeCallbacksAndMessages(null)
+        snapshotItemPref()
         saveProgress()
+        audioGuard?.stop()
+        audioGuard = null
+        handler.removeCallbacksAndMessages(null)
         // v0.14.4: background-play keep-alive dies with the page.
         if (bgServiceStarted) BackgroundPlayService.stop(this)
         // v0.14.4: an in-flight power recording is silent-saved.

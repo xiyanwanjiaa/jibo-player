@@ -76,6 +76,15 @@ object CastControl {
             """<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" """ +
             """s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/">""" +
             """<s:Body><u:$action xmlns:u="$serviceUrn">$inner</u:$action></s:Body></s:Envelope>"""
+        // S11 (defense in depth; discovery already pins control
+        // URLs to the SSDP sender): SOAP only ever goes to an
+        // http(s) URL without userinfo, and an IP-literal host
+        // must be private/loopback/link-local — never a public
+        // or arbitrary internal address a description invented.
+        if (!isAllowedControlUrl(controlUrl)) {
+            DiagLog.log("投屏", "SOAP $action 目标地址不合规，已拒绝")
+            return@withContext null
+        }
         try {
             val req = Request.Builder()
                 .url(controlUrl)
@@ -87,13 +96,13 @@ object CastControl {
                 val body = resp.body?.string()
                 if (!resp.isSuccessful) {
                     val fault = body?.let { tagText(it, "faultstring") } ?: "HTTP ${resp.code}"
-                    DiagLog.log("投屏", "SOAP $action 失败：$fault")
+                    DiagLog.log("投屏", "SOAP $action 失败：${redactUrlSecrets(fault)}")
                     return@withContext null
                 }
                 body
             }
         } catch (e: Exception) {
-            DiagLog.log("投屏", "SOAP $action 异常：${e.message}")
+            DiagLog.log("投屏", "SOAP $action 异常：${redactUrlSecrets(e.message)}")
             null
         }
     }
@@ -306,4 +315,25 @@ object CastControl {
         }
         return ((h * 60 + m) * 60 + s) * 1000 + fracMs
     }
+}
+
+/** Control-URL scope check (S11): http(s), no userinfo, and an
+ * IPv4-literal host must be site-local / loopback / link-local.
+ * Hostnames are allowed (LAN mDNS names resolve locally; the
+ * discovery layer already pinned them to the SSDP sender). */
+internal fun isAllowedControlUrl(url: String): Boolean {
+    val u = try { java.net.URL(url) } catch (_: Exception) { return false }
+    if (u.protocol != "http" && u.protocol != "https") return false
+    if (!u.userInfo.isNullOrEmpty()) return false
+    val host = u.host ?: return false
+    if (host.isEmpty()) return false
+    val parts = host.split('.')
+    if (parts.size == 4 && parts.all { it.toIntOrNull() in 0..255 }) {
+        val a = parts[0].toInt(); val b = parts[1].toInt()
+        return a == 10 || a == 127 ||
+            (a == 172 && b in 16..31) ||
+            (a == 192 && b == 168) ||
+            (a == 169 && b == 254)
+    }
+    return true
 }

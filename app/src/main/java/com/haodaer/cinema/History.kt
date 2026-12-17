@@ -90,11 +90,22 @@ fun HistoryScreen(
     var rows by remember { mutableStateOf<List<ProgressEntity>>(emptyList()) }
     var loaded by remember { mutableStateOf(false) }
 
+    // Bug-hunt E4/E1: reload generation (delete/clear racing the
+    // initial load must not resurrect stale rows) and a by-uri map
+    // so each row stops linear-scanning the whole library on every
+    // recomposition (first match wins, same as the old firstOrNull).
+    var reloadGen by remember { mutableIntStateOf(0) }
+    val itemByUri = remember(items) {
+        val m = HashMap<String, VideoItem>(items.size)
+        for (it in items) if (it.uri !in m) m[it.uri] = it
+        m
+    }
     suspend fun reload() {
+        val gen = ++reloadGen
         // v0.12.1: guarded — a DB read failure shows the empty state
         // instead of crashing through the LaunchedEffect below.
         try {
-            rows = withContext(Dispatchers.IO) {
+            val fresh = withContext(Dispatchers.IO) {
                 // v0.14.7: history reads the progress table directly,
                 // bypassing LibraryRules — folder-excluded items must
                 // disappear here too (their progress rows stay put;
@@ -103,10 +114,11 @@ fun HistoryScreen(
                     it.lastWatched > 0 && !HiddenPaths.isExcluded(context, it.uri)
                 }.sortedByDescending { it.lastWatched }
             }
+            if (gen == reloadGen) rows = fresh
         } catch (e: Exception) {
             if (e is kotlinx.coroutines.CancellationException) throw e
         }
-        loaded = true
+        if (gen == reloadGen) loaded = true
     }
     // v0.15.99: clear-history asks first (audit UI M5) — it wipes
     // the whole progress table, resume positions included.
@@ -116,7 +128,7 @@ fun HistoryScreen(
     // v0.16.7: WideContent — tablet mode caps the column.
     val tablet = LocalTabletMode.current
     val form = LocalWideForm.current
-    Column(Modifier.wideContentMax(tablet, form).padding(horizontal = 20.dp)) {
+    Column(Modifier.wideContentMax(tablet, form).padding(horizontal = pageSidePadding())) {
         Spacer(Modifier.height(16.dp))
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text(
@@ -178,7 +190,7 @@ fun HistoryScreen(
             // indexed the captured rows list by position, the same Lazy
             // crash shape as the detail page's episode list had.
             items(rows, key = { it.uri }) { row ->
-                val item = items.firstOrNull { it.uri == row.uri }
+                val item = itemByUri[row.uri]
                     ?: VideoItem(row.uri, row.title, Kind.MOVIE, null, null, null, 0L, "")
                 val pct = if (row.durationMs > 0) {
                     (row.positionMs.toFloat() / row.durationMs).coerceIn(0f, 1f)

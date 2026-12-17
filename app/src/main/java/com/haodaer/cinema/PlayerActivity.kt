@@ -96,9 +96,88 @@ import kotlin.math.roundToInt
 /** One playable entry in the player's (optional) episode playlist.
  * [sizeBytes] is the scanned file size (0 = unknown); v0.14.6 uses
  * it to derive an average bitrate when the container has none. */
-private data class EpRef(val uri: String, val title: String, val sizeBytes: Long = 0L)
+private data class EpRef(val uri: String, val title: String, val sizeBytes: Long = 0L, val sourceId: String = "")
+
+
+/** Bug-hunt F11: data-source routing per ITEM, not per first item.
+ * Each open() resolves the entry's own source (SMB uri host = source
+ * id; http entries match the queue by uri) and delegates to that
+ * source's factory, cached per source id. A queue spanning sources
+ * (manual pins, mixed folders) no longer plays later items through
+ * the first item's SMB/auth factory — or fails for lack of one. */
+private class RoutingDataSource(
+    private val context: android.content.Context,
+    private val queue: () -> List<EpRef>,
+    private val fallbackSourceId: () -> String
+) : DataSource {
+    private val listeners = mutableListOf<androidx.media3.datasource.TransferListener>()
+    private var delegate: DataSource? = null
+    override fun addTransferListener(l: androidx.media3.datasource.TransferListener) {
+        listeners += l
+        delegate?.addTransferListener(l)
+    }
+    override fun open(dataSpec: androidx.media3.datasource.DataSpec): Long {
+        val uri = dataSpec.uri.toString()
+        val factory = factoryFor(uri)
+        val d = factory.createDataSource()
+        listeners.forEach { d.addTransferListener(it) }
+        delegate = d
+        return d.open(dataSpec)
+    }
+    override fun read(buffer: ByteArray, offset: Int, length: Int): Int =
+        delegate?.read(buffer, offset, length) ?: -1
+    override fun getUri(): Uri? = delegate?.uri
+    override fun getResponseHeaders(): Map<String, List<String>> =
+        delegate?.responseHeaders ?: emptyMap()
+    override fun close() {
+        try { delegate?.close() } finally { delegate = null }
+    }
+    private fun factoryFor(uri: String): DataSource.Factory {
+        val entrySourceId = when {
+            uri.startsWith("cinema-smb://") -> parseSmbItemUri(uri)?.first
+            else -> queue().firstOrNull { it.uri == uri }?.sourceId
+                ?.takeIf { it.isNotEmpty() }
+        } ?: fallbackSourceId()
+        synchronized(cache) {
+            cache[entrySourceId + "|" + uri.substringBefore("://")]?.let { return it }
+            val source = Sources.find(context, entrySourceId)
+            val f: DataSource.Factory = when {
+                uri.startsWith("cinema-smb://") && source != null &&
+                    source.type == SourceType.SMB -> SmbDataSourceFactory(source)
+                uri.startsWith("http") && source?.basicAuth() != null -> {
+                    val http = DefaultHttpDataSource.Factory()
+                        .setConnectTimeoutMs(15_000)
+                        .setReadTimeoutMs(30_000)
+                        .setDefaultRequestProperties(
+                            mapOf("Authorization" to source.basicAuth()!!)
+                        )
+                        // Bug-hunt S7 (suspected): no cross-protocol
+                        // redirect hop carrying Basic credentials.
+                        .setAllowCrossProtocolRedirects(false)
+                    DefaultDataSource.Factory(context, http)
+                }
+                uri.startsWith("http") -> {
+                    val http = DefaultHttpDataSource.Factory()
+                        .setConnectTimeoutMs(15_000)
+                        .setReadTimeoutMs(30_000)
+                        .setAllowCrossProtocolRedirects(true)
+                    DefaultDataSource.Factory(context, http)
+                }
+                else -> DefaultDataSource.Factory(context)
+            }
+            cache[entrySourceId + "|" + uri.substringBefore("://")] = f
+            return f
+        }
+    }
+    companion object {
+        private val cache = HashMap<String, DataSource.Factory>()
+    }
+}
 
 class PlayerActivity : ComponentActivity(), ModalHudHost {
+    override fun attachBaseContext(newBase: android.content.Context) {
+        super.attachBaseContext(TvDensity.wrap(newBase))
+    }
     private lateinit var player: ExoPlayer
     private lateinit var playerView: PlayerView
     private lateinit var dsFactory: DataSource.Factory
@@ -472,6 +551,12 @@ class PlayerActivity : ComponentActivity(), ModalHudHost {
     private var sourceId: String = ""
     private var pendingStartMs: Long = -1L
     private var prefAppliedIndex: Int = -1
+    // Bug-hunt F2: snapshot only after this item's pref was applied
+    // at READY, and never while long-press 2x is held.
+    private var prefReadyIndex: Int = -1
+    private var longPressSpeedActive = false
+    private var audioGuard: PlayerAudioGuard? = null
+    private var lastControlFocus: View? = null
 
     // Buffering watchdog state.
     private var bufferingSince: Long = 0L
@@ -550,10 +635,31 @@ class PlayerActivity : ComponentActivity(), ModalHudHost {
     private val flashHideRunnable = Runnable {
         if (::centerFlash.isInitialized) centerFlash.visibility = View.GONE
     }
-    private val hideControlsRunnable = Runnable {
+    private val hideControlsRunnable: Runnable = object : Runnable { override fun run() {
         if (::player.isInitialized && player.isPlaying && !scrubbingSeek && !controlsLocked) {
-            setControlsVisible(false)
+            // Bug-hunt TV F3: never yank the bar from under a remote
+            // user mid-navigation; re-check after another interval.
+            val f = currentFocus
+            if (Prefs.isTv && f != null && f.visibility == View.VISIBLE &&
+                ((::topBar.isInitialized && isDescendantOf(f, topBar)) ||
+                 (::bottomZone.isInitialized && isDescendantOf(f, bottomZone)))
+            ) {
+                lastControlFocus = f
+                gestureHandler.postDelayed(this, 3500)
+            } else {
+                if (f != null) lastControlFocus = f
+                setControlsVisible(false)
+            }
         }
+    } }
+
+    private fun isDescendantOf(v: View, parent: View): Boolean {
+        var cur: View? = v
+        while (cur != null) {
+            if (cur === parent) return true
+            cur = cur.parent as? View
+        }
+        return false
     }
     private val progressTickRunnable = object : Runnable {
         override fun run() {
@@ -569,6 +675,92 @@ class PlayerActivity : ComponentActivity(), ModalHudHost {
     // through setChipsVisible, and (re)arms the auto-hide timer while
     // the controls are up. The floating HUD is NOT part of this: it
     // never follows the controls any more.
+
+    /** TV 遥控（0.1.7-tv，形态参考 TVBox/ApexDrama 只学形态）：
+     * 控制条藏着时方向键/确认/菜单键先唤出并落焦播放键；
+     * 显示时方向键走系统焦点遍历（芯片已 tvFocusable）。 */
+    override fun dispatchKeyEvent(event: android.view.KeyEvent): Boolean {
+        if (Prefs.isTv && event.action == android.view.KeyEvent.ACTION_DOWN) {
+            when (event.keyCode) {
+                // Bug-hunt TV F6: media keys work on Exo too.
+                android.view.KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE,
+                android.view.KeyEvent.KEYCODE_MEDIA_PLAY,
+                android.view.KeyEvent.KEYCODE_MEDIA_PAUSE -> {
+                    if (::player.isInitialized) {
+                        if (player.isPlaying) player.pause() else {
+                            audioGuard?.request(); player.play()
+                        }
+                    }
+                    setControlsVisible(true)
+                    return true
+                }
+                android.view.KeyEvent.KEYCODE_MENU -> {
+                    // Menu toggles the bar; while locked it is the
+                    // remote-reachable unlock (F6).
+                    if (controlsLocked) {
+                        controlsLocked = false
+                        if (::unlockBtn.isInitialized) unlockBtn.visibility = View.GONE
+                        setControlsVisible(true)
+                        toast("已解锁")
+                        return true
+                    }
+                    if (chipsWantedVisible) {
+                        currentFocus?.let { lastControlFocus = it }
+                        setControlsVisible(false)
+                    } else {
+                        setControlsVisible(true)
+                        (lastControlFocus?.takeIf { it.visibility == View.VISIBLE }
+                            ?: if (::centerPlayBtn.isInitialized) centerPlayBtn else null)
+                            ?.requestFocus()
+                    }
+                    return true
+                }
+                android.view.KeyEvent.KEYCODE_DPAD_LEFT, android.view.KeyEvent.KEYCODE_DPAD_RIGHT,
+                android.view.KeyEvent.KEYCODE_DPAD_UP, android.view.KeyEvent.KEYCODE_DPAD_DOWN,
+                android.view.KeyEvent.KEYCODE_DPAD_CENTER, android.view.KeyEvent.KEYCODE_ENTER -> {
+                    if (controlsLocked) {
+                        // Locked on TV: focus the unlock badge so
+                        // centre/enter can reach it (F6).
+                        if (::unlockBtn.isInitialized) {
+                            unlockBtn.visibility = View.VISIBLE
+                            unlockBtn.tvFocusable()
+                            unlockBtn.requestFocus()
+                        }
+                        if (event.keyCode == android.view.KeyEvent.KEYCODE_DPAD_CENTER ||
+                            event.keyCode == android.view.KeyEvent.KEYCODE_ENTER
+                        ) {
+                            if (currentFocus === unlockBtn && event.repeatCount > 0) {
+                                controlsLocked = false
+                                unlockBtn.visibility = View.GONE
+                                setControlsVisible(true)
+                                toast("已解锁")
+                                return true
+                            }
+                        }
+                        return true
+                    }
+                    if (!chipsWantedVisible) {
+                        setControlsVisible(true)
+                        // Restore where navigation left off (F3).
+                        (lastControlFocus?.takeIf { it.visibility == View.VISIBLE }
+                            ?: if (::centerPlayBtn.isInitialized) centerPlayBtn else null)
+                            ?.requestFocus()
+                        return true
+                    }
+                    setControlsVisible(true)
+                    if (::seekBar.isInitialized && currentFocus == seekBar &&
+                        (event.keyCode == android.view.KeyEvent.KEYCODE_DPAD_LEFT ||
+                         event.keyCode == android.view.KeyEvent.KEYCODE_DPAD_RIGHT)) {
+                        val delta = if (event.keyCode == android.view.KeyEvent.KEYCODE_DPAD_LEFT) -10_000L else 10_000L
+                        if (::player.isInitialized) player.seekTo((player.currentPosition + delta).coerceAtLeast(0L))
+                        return true
+                    }
+                }
+            }
+        }
+        return super.dispatchKeyEvent(event)
+    }
+
     private fun setControlsVisible(visible: Boolean) {
         setChipsVisible(visible)
         gestureHandler.removeCallbacks(hideControlsRunnable)
@@ -734,25 +926,25 @@ class PlayerActivity : ComponentActivity(), ModalHudHost {
 
         // Playlist handed over by the library (same-show episodes); fall back
         // to the single tapped item.
-        val epUris = intent.getStringArrayListExtra("epUris")
-        val epTitles = intent.getStringArrayListExtra("epTitles")
-        val epSizes = intent.getLongArrayExtra("epSizes")
         isEpisode = intent.getBooleanExtra("isEpisode", false)
-        playlist = if (!epUris.isNullOrEmpty()) {
-            // v0.13.2: a missing/blank handed-over title falls back to
-            // the decoded file name — a queue row must never be blank.
-            epUris.mapIndexed { i, u ->
+        // Bug-hunt C2: queue from the in-process store (queueId);
+        // legacy extras remain a fallback inside playQueueEntries.
+        val handed = intent.playQueueEntries(sourceId)
+        playlist = if (!handed.isNullOrEmpty()) {
+            handed.map { e ->
                 EpRef(
-                    u, epTitles?.getOrNull(i)?.ifBlank { null } ?: fileNameOf(u),
-                    epSizes?.getOrNull(i) ?: 0L
+                    e.uri, e.title.ifBlank { fileNameOf(e.uri) },
+                    e.sizeBytes, e.sourceId.ifBlank { sourceId }
                 )
             }
         } else {
-            listOf(EpRef(firstUri, firstTitle.ifBlank { fileNameOf(firstUri) }))
+            listOf(EpRef(firstUri, firstTitle.ifBlank { fileNameOf(firstUri) }, 0L, sourceId))
         }
         epIndex = intent.getIntExtra("epIndex", 0).coerceIn(0, playlist.lastIndex)
         videoUri = playlist[epIndex].uri
         videoTitle = playlist[epIndex].title
+        sourceId = playlist[epIndex].sourceId.ifBlank { sourceId }
+        currentSource = Sources.find(this, sourceId) ?: currentSource
         // v0.13.2: seed the timeline cache with the plain queue NOW, so
         // a rebuild landing before loadCurrent's probed items arrive
         // (decoder chip tapped during the load window, an early error)
@@ -762,7 +954,10 @@ class PlayerActivity : ComponentActivity(), ModalHudHost {
             MediaItem.Builder().setUri(Uri.parse(it.uri)).setMediaId(it.uri).build()
         }
 
-        requestedOrientation = if (Prefs.playerLandscape(this))
+        // TV 砍竖屏：恒固定横屏，不读偏好、不跟传感器。
+        requestedOrientation = if (Prefs.isTv)
+            ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
+        else if (Prefs.playerLandscape(this))
             ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
         else
             ActivityInfo.SCREEN_ORIENTATION_SENSOR
@@ -846,7 +1041,7 @@ class PlayerActivity : ComponentActivity(), ModalHudHost {
         root.addView(topBarCol, FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT,
             Gravity.TOP
-        ).apply { topMargin = dp(14); leftMargin = dp(14); rightMargin = dp(14) })
+        ).apply { topMargin = dp(if (Prefs.isTv) 24 else 14); leftMargin = dp(if (Prefs.isTv) 40 else 14); rightMargin = dp(if (Prefs.isTv) 40 else 14) })
 
         // Centre flash: transient state icon only (play/pause
         // feedback) — never a resident control (user revision).
@@ -933,6 +1128,7 @@ class PlayerActivity : ComponentActivity(), ModalHudHost {
         durText.textSize = 12f
         durText.text = "00:00"
         seekBar = SeekBar(this)
+        seekBar.tvFocusable(8f)
         seekBar.max = 1000
         try {
             val primary = android.content.res.ColorStateList.valueOf(
@@ -979,7 +1175,7 @@ class PlayerActivity : ComponentActivity(), ModalHudHost {
         root.addView(bottomZone, FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT,
             Gravity.BOTTOM
-        ).apply { leftMargin = dp(14); rightMargin = dp(14); bottomMargin = dp(10) })
+        ).apply { leftMargin = dp(if (Prefs.isTv) 40 else 14); rightMargin = dp(if (Prefs.isTv) 40 else 14); bottomMargin = dp(if (Prefs.isTv) 24 else 10) })
         populateQuickRow()
 
         // Play-lock badge (v0.14.1): while the play lock is on, this
@@ -1041,6 +1237,8 @@ class PlayerActivity : ComponentActivity(), ModalHudHost {
         loadingText = TextView(this)
         loadingText.setTextColor(0xEEFFFFFF.toInt())
         loadingText.textSize = 13f
+        loadingText.gravity = Gravity.CENTER
+        loadingText.setPadding(dp(24), 0, dp(24), 0)
         loadingText.text = "小极加载中…"
         // v0.15.24: the loading spinner is a spinning character
         // face (see themedLoadingSpinner in Themes.kt) — since
@@ -1249,25 +1447,8 @@ class PlayerActivity : ComponentActivity(), ModalHudHost {
             systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
         }
 
-        dsFactory = when {
-            videoUri.startsWith("cinema-smb://") && source != null && source.type == SourceType.SMB ->
-                SmbDataSourceFactory(source)
-            videoUri.startsWith("http") && source?.basicAuth() != null -> {
-                val http = DefaultHttpDataSource.Factory()
-                    .setConnectTimeoutMs(15_000)
-                    .setReadTimeoutMs(30_000)
-                    .setDefaultRequestProperties(mapOf("Authorization" to source.basicAuth()!!))
-                    .setAllowCrossProtocolRedirects(true)
-                DefaultDataSource.Factory(this, http)
-            }
-            videoUri.startsWith("http") -> {
-                val http = DefaultHttpDataSource.Factory()
-                    .setConnectTimeoutMs(15_000)
-                    .setReadTimeoutMs(30_000)
-                    .setAllowCrossProtocolRedirects(true)
-                DefaultDataSource.Factory(this, http)
-            }
-            else -> DefaultDataSource.Factory(this)
+        dsFactory = DataSource.Factory {
+            RoutingDataSource(this, { playlist }, { sourceId })
         }
         // Set up the Wi-Fi keep-alive used while network items play.
         // (v0.13 also installed an SMB self-healing toast callback on
@@ -1283,6 +1464,14 @@ class PlayerActivity : ComponentActivity(), ModalHudHost {
         // the gesture layer; auto-hide runs on hideControlsRunnable.
         playerView.useController = false
         setupGestures()
+        audioGuard = PlayerAudioGuard(
+            this,
+            isPlaying = { ::player.isInitialized && player.isPlaying },
+            pause = { if (::player.isInitialized) player.pause() },
+            resume = { if (::player.isInitialized) player.play() },
+            setVolume = { v -> if (::player.isInitialized && !muted) player.volume = v }
+        )
+        audioGuard?.request()
         loadCurrent(autoplay = true)
         // v0.14: the seek/transport mirror tick (the frozen stubs'
         // runnable, finally posted) + start with the controls shown.
@@ -1336,10 +1525,11 @@ class PlayerActivity : ComponentActivity(), ModalHudHost {
             } catch (_: Exception) {
                 emptyList()
             }
+            val deduped = cached.distinctBy { it.uri }
             MediaItem.Builder()
                 .setUri(Uri.parse(ref.uri))
                 .setMediaId(ref.uri)
-                .apply { if (cached.isNotEmpty()) setSubtitleConfigurations(cached) }
+                .apply { if (deduped.isNotEmpty()) setSubtitleConfigurations(deduped) }
                 .build()
         }
     }
@@ -1372,7 +1562,7 @@ class PlayerActivity : ComponentActivity(), ModalHudHost {
         }
         subProbeJob?.cancel()
         subProbeUri = ref.uri
-        val source = currentSource
+        val source = Sources.find(this, ref.sourceId.ifBlank { sourceId }) ?: currentSource
         val deferred = lifecycleScope.async(Dispatchers.IO) {
             try {
                 Subs.configsFor(this@PlayerActivity, source, ref.uri)
@@ -1412,7 +1602,8 @@ class PlayerActivity : ComponentActivity(), ModalHudHost {
             if (current.mediaId != uri) return
             val existing = current.localConfiguration?.subtitleConfigurations ?: emptyList()
             if (existing.map { it.uri }.toSet() == configs.map { it.uri }.toSet()) return
-            val merged = existing.filter { old -> configs.none { it.uri == old.uri } } + configs
+            val merged = (existing.filter { old -> configs.none { it.uri == old.uri } } + configs)
+                .distinctBy { it.uri }
             val newItem = current.buildUpon().setSubtitleConfigurations(merged).build()
             player.replaceMediaItem(index, newItem)
             if (index in timelineCache.indices && timelineCache[index].mediaId == uri) {
@@ -1458,6 +1649,7 @@ class PlayerActivity : ComponentActivity(), ModalHudHost {
         openStage = "构建播放列表"
         armOpenDeadline()
         lifecycleScope.launch {
+            try {
             val saved = AppDb.get(this@PlayerActivity).progressDao().get(videoUri)
             val savedPos = saved?.positionMs ?: 0L
             var start = savedPos
@@ -1490,7 +1682,7 @@ class PlayerActivity : ComponentActivity(), ModalHudHost {
             }
             if (!probedConfigs.isNullOrEmpty()) {
                 items[epIndex] = items[epIndex].buildUpon()
-                    .setSubtitleConfigurations(probedConfigs)
+                    .setSubtitleConfigurations(probedConfigs.distinctBy { it.uri })
                     .build()
             }
             timelineCache = items
@@ -1513,6 +1705,22 @@ class PlayerActivity : ComponentActivity(), ModalHudHost {
             }
             if (savedPos > 30_000) toast("从上次进度继续播放")
             else if (skippedIntro) toast("已跳过片头 ${Prefs.skipIntroSeconds(this@PlayerActivity)} 秒")
+            } catch (e: Exception) {
+                if (e is kotlinx.coroutines.CancellationException) throw e
+                // Bug-hunt C11: a Room/URI/player failure in the load
+                // chain lands on an error dialog, never a crash.
+                DiagLog.log("播放", "Exo 加载失败：${e.javaClass.simpleName} ${e.message ?: ""}")
+                hideLoading()
+                disarmOpenDeadline()
+                if (!isFinishing && !isDestroyed) {
+                    PlayerDialogs.showMessage(
+                        this@PlayerActivity, "打开失败",
+                        "这个文件没能打开（${e.message ?: e.javaClass.simpleName}）。" +
+                            "可以返回重试，或换 IJK / MPV 内核试试。",
+                        listOf("返回" to { finish() })
+                    )
+                }
+            }
         }
     }
 
@@ -1634,7 +1842,12 @@ class PlayerActivity : ComponentActivity(), ModalHudHost {
         if (skip <= 0) return
         val uri = videoUri
         lifecycleScope.launch {
-            val saved = AppDb.get(this@PlayerActivity).progressDao().get(uri)
+            val saved = try {
+                AppDb.get(this@PlayerActivity).progressDao().get(uri)
+            } catch (e: Exception) {
+                if (e is kotlinx.coroutines.CancellationException) throw e
+                null
+            }
             if ((saved?.positionMs ?: 0L) == 0L && ::player.isInitialized &&
                 player.currentMediaItem?.mediaId == uri &&
                 player.currentPosition < skip * 1000L
@@ -1894,9 +2107,9 @@ class PlayerActivity : ComponentActivity(), ModalHudHost {
                                 val i = Intent(this@PlayerActivity, IjkPlayerActivity::class.java).apply {
                                     putExtra("uri", videoUri); putExtra("title", videoTitle)
                                     putExtra("sourceId", sourceId)
-                                    putStringArrayListExtra("epUris", ArrayList(playlist.map { it.uri }))
-                                    putStringArrayListExtra("epTitles", ArrayList(playlist.map { it.title }))
-                                    putExtra("epSizes", playlist.map { it.sizeBytes }.toLongArray())
+                                    putPlayQueue(playlist.map {
+                                        PlayQueueEntry(it.uri, it.title, it.sizeBytes, it.sourceId)
+                                    })
                                     putExtra("epIndex", epIndex)
                                     putExtra("isEpisode", isEpisode)
                                     putExtra("startMs", if (pos > 0) pos else -1L)
@@ -1946,6 +2159,8 @@ class PlayerActivity : ComponentActivity(), ModalHudHost {
                             prefAppliedIndex = epIndex
                             applyItemPref()
                         }
+                        prefReadyIndex = epIndex
+                        if (p.playWhenReady) audioGuard?.request()
                     }
                     Player.STATE_ENDED -> {
                         // v0.10: the timeline ended — close out any active
@@ -2005,8 +2220,16 @@ class PlayerActivity : ComponentActivity(), ModalHudHost {
                 // evaluation releases the Wi-Fi locks.
                 updateWifiLock()
                 clearAbRepeat()
-                lastSnapshot?.takeIf { it.uri == videoUri }?.let { snap ->
-                    lifecycleScope.launch { writeProgress(snap) }
+                // Bug-hunt F2/F3: capture the OUTGOING item before
+                // videoUri flips — its pref snapshot and its freshest
+                // position (not the up-to-5s-old periodic snapshot).
+                if (prefReadyIndex == epIndex) snapshotItemPref()
+                val outgoing = progressSnapshot()
+                    ?: lastSnapshot?.takeIf { it.uri == videoUri }
+                outgoing?.let { snap ->
+                    lifecycleScope.launch(kotlinx.coroutines.NonCancellable) {
+                        try { writeProgress(snap) } catch (_: Exception) {}
+                    }
                 }
                 val idx = p.currentMediaItemIndex
                 if (idx in playlist.indices) {
@@ -2041,6 +2264,15 @@ class PlayerActivity : ComponentActivity(), ModalHudHost {
                     resetItemPower()
                 }
                 prefAppliedIndex = -1 // v0.11: new item — its pref applies at READY
+                prefReadyIndex = -1
+                // Per-entry source follows the item (F11).
+                playlist.getOrNull(epIndex)?.let { e ->
+                    if (e.sourceId.isNotBlank()) {
+                        sourceId = e.sourceId
+                        currentSource = Sources.find(this@PlayerActivity, sourceId)
+                            ?: currentSource
+                    }
+                }
                 if (::decoderStatus.isInitialized) decoderStatus.text = INIT_STATUS_TEXT
                 if (::tunnelStatus.isInitialized) tunnelStatus.text = "隧道：…"
                 bufferingSince = 0L
@@ -2331,6 +2563,13 @@ class PlayerActivity : ComponentActivity(), ModalHudHost {
      */
     private fun snapshotItemPref() {
         if (!::player.isInitialized) return
+        // Bug-hunt F2: no snapshot before tracks/pref are ready for
+        // THIS item, and never capture long-press temporary 2x.
+        if (prefReadyIndex != epIndex || longPressSpeedActive) return
+        if (player.playbackState == Player.STATE_IDLE ||
+            player.playbackState == Player.STATE_BUFFERING &&
+            player.currentTracks.groups.isEmpty()
+        ) return
         try {
             var aId: String? = null
             var aLang: String? = null
@@ -2348,9 +2587,14 @@ class PlayerActivity : ComponentActivity(), ModalHudHost {
                 }
             }
             val subOff = player.trackSelectionParameters.disabledTrackTypes.contains(C.TRACK_TYPE_TEXT)
+            val old = ItemState.getPref(this, ItemState.key(sourceId, videoUri))
             ItemState.setPref(
                 this, ItemState.key(sourceId, videoUri),
-                ItemPref(aId, aLang, sId, sLang, subOff, player.playbackParameters.speed)
+                ItemPref(
+                    aId ?: old?.audioId, aLang ?: old?.audioLang,
+                    sId ?: old?.subId, sLang ?: old?.subLang,
+                    subOff, SPEEDS.getOrNull(speedIdx) ?: player.playbackParameters.speed
+                )
             )
         } catch (_: Exception) {
         }
@@ -2374,10 +2618,39 @@ class PlayerActivity : ComponentActivity(), ModalHudHost {
                     if (!::player.isInitialized) break
                     if (player.playbackState == Player.STATE_BUFFERING) {
                         val pct = player.bufferedPercentage
-                        loadingText.text = if (pct in 1..99) "小极加载中 $pct%" else "小极加载中…"
+                        val base = if (pct in 1..99) "小极加载中 $pct%" else "小极加载中…"
+                        // v1.13 (r24 C2): sustained buffering gets a
+                        // plain-language verdict from numbers already
+                        // on hand — net rate vs the file's bitrate —
+                        // instead of leaving the user to compare the
+                        // HUD figures themselves. Display only.
+                        loadingText.text = base + (bufferingVerdict() ?: "")
                     }
                 }
             }
+        }
+    }
+
+    /**
+     * v1.13 (r24 C2): one-line cause for SUSTAINED buffering
+     * (>= 4 s, network items only), comparing the smoothed net
+     * rate the HUD already shows against the file's bitrate
+     * (nominal, else the size/duration estimate). Null — no
+     * verdict — when either number is unknown: never guess.
+     */
+    private fun bufferingVerdict(): String? {
+        if (!isNetworkItem() || bufferingSince == 0L) return null
+        if (SystemClock.elapsedRealtime() - bufferingSince < 4_000) return null
+        val net = netRateSmooth ?: return null
+        val bitrate = videoBitrateBps(player.videoFormat)
+        if (bitrate <= 0) return null
+        return when {
+            net <= 0L ->
+                "\n当前几乎没有数据进来，多半是服务器或网络没在送数据"
+            net * 8 < bitrate ->
+                "\n网速约 ${formatMbps(net)}，低于本片码率 ${fmtBitrate(bitrate)}，卡顿多半是网络跟不上"
+            else ->
+                "\n网速约 ${formatMbps(net)}，不低于本片码率 ${fmtBitrate(bitrate)}，卡顿多半不是带宽不够（服务器或网络抖动）"
         }
     }
 
@@ -2426,7 +2699,7 @@ class PlayerActivity : ComponentActivity(), ModalHudHost {
         val tv = TextView(this)
         tv.text = text
         tv.setTextColor(Color.WHITE)
-        tv.textSize = 11.5f
+        tv.textSize = if (Prefs.isTv) 13.5f else 11.5f
         tv.setPadding(dp(10), dp(6), dp(10), dp(6))
         val bg = GradientDrawable()
         bg.shape = GradientDrawable.RECTANGLE
@@ -2434,6 +2707,7 @@ class PlayerActivity : ComponentActivity(), ModalHudHost {
         bg.setColor(CHIP_FILL)
         tv.background = bg
         tv.setOnClickListener { onClick() }
+        tv.tvFocusable()
         return tv
     }
 
@@ -2450,7 +2724,7 @@ class PlayerActivity : ComponentActivity(), ModalHudHost {
         // field (user catch) — the label rides under the icon.
         tv.text = desc
         tv.setTextColor(Color.WHITE)
-        tv.textSize = 11f
+        tv.textSize = if (Prefs.isTv) 13f else 11f
         tv.gravity = Gravity.CENTER
         tv.setPadding(dp(12), dp(6), dp(12), dp(6))
         val bg = GradientDrawable()
@@ -2469,6 +2743,7 @@ class PlayerActivity : ComponentActivity(), ModalHudHost {
         } catch (_: Exception) {
         }
         tv.setOnClickListener { onClick() }
+        tv.tvFocusable()
         return tv
     }
 
@@ -2681,7 +2956,8 @@ class PlayerActivity : ComponentActivity(), ModalHudHost {
             bgChip = chip("后台") { toggleBackgroundPlay() }
             bgChip!!
         }
-    )
+    // TV 砍竖屏：旋转芯片不出现（恒横屏，无可旋）。
+    ).filter { !Prefs.isTv || it.key != "rotate" }
 
     /** The bottom function row (chipRow === fnRow): since
      * v0.15.23 a fixed icon row — populateChips renders the five
@@ -2885,7 +3161,7 @@ class PlayerActivity : ComponentActivity(), ModalHudHost {
             chipRow.addView(view, lp)
             first = false
         }
-        for (key in MAIN_ROW_KEYS) {
+        for (key in MAIN_ROW_KEYS.filter { !Prefs.isTv || it != "lock" }) {
             val def = byKey[key] ?: continue
             add(def.build())
         }
@@ -3008,7 +3284,8 @@ class PlayerActivity : ComponentActivity(), ModalHudHost {
             }
         }
         var dialog: Dialog? = null
-        for (key in MORE_KEYS) {
+        // TV 藏手机专属：画中画/截图/后台/旋转。
+        for (key in MORE_KEYS.filter { !Prefs.isTv || it !in setOf("pip", "shot", "bg", "rotate") }) {
             val cell = iconChip(
                 MORE_ICONS[key] ?: R.drawable.ic_jibo_info,
                 byKey[key]?.label ?: key
@@ -3065,6 +3342,7 @@ class PlayerActivity : ComponentActivity(), ModalHudHost {
         )
         trackModal(dlg)
         dlg.show()
+        if (Prefs.isTv) grid.getChildAt(0)?.requestFocus()
     }
 
     /**
@@ -3231,6 +3509,12 @@ class PlayerActivity : ComponentActivity(), ModalHudHost {
     }
 
     private fun switchKernel(target: Int) {
+        snapshotItemPref() // F1: choices ride ItemState into the next kernel
+        progressSnapshot()?.let { snap ->
+            lifecycleScope.launch(kotlinx.coroutines.NonCancellable) {
+                try { writeProgress(snap) } catch (_: Exception) {}
+            }
+        }
         val pos = if (::player.isInitialized) {
             try { player.currentPosition } catch (_: Exception) { 0L }
         } else 0L
@@ -3239,9 +3523,9 @@ class PlayerActivity : ComponentActivity(), ModalHudHost {
         val i = Intent(this, cls).apply {
             putExtra("uri", videoUri); putExtra("title", videoTitle)
             putExtra("sourceId", sourceId)
-            putStringArrayListExtra("epUris", ArrayList(playlist.map { it.uri }))
-            putStringArrayListExtra("epTitles", ArrayList(playlist.map { it.title }))
-            putExtra("epSizes", playlist.map { it.sizeBytes }.toLongArray())
+            putPlayQueue(playlist.map {
+                PlayQueueEntry(it.uri, it.title, it.sizeBytes, it.sourceId)
+            })
             putExtra("epIndex", epIndex)
             putExtra("isEpisode", isEpisode)
             putExtra("startMs", if (pos > 0) pos else -1L)
@@ -3317,6 +3601,7 @@ class PlayerActivity : ComponentActivity(), ModalHudHost {
 
     /** Runtime-only orientation override; the Mine-page default is untouched. */
     private fun cycleRotate() {
+        if (Prefs.isTv) return // TV 恒横屏
         rotateState = (rotateState + 1) % 3
         requestedOrientation = when (rotateState) {
             0 -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
@@ -4391,9 +4676,9 @@ class PlayerActivity : ComponentActivity(), ModalHudHost {
                         val i = Intent(this, IjkPlayerActivity::class.java).apply {
                             putExtra("uri", videoUri); putExtra("title", videoTitle)
                             putExtra("sourceId", sourceId)
-                            putStringArrayListExtra("epUris", ArrayList(playlist.map { it.uri }))
-                            putStringArrayListExtra("epTitles", ArrayList(playlist.map { it.title }))
-                            putExtra("epSizes", playlist.map { it.sizeBytes }.toLongArray())
+                            putPlayQueue(playlist.map {
+                                PlayQueueEntry(it.uri, it.title, it.sizeBytes, it.sourceId)
+                            })
                             putExtra("epIndex", epIndex)
                             putExtra("isEpisode", isEpisode)
                             putExtra("startMs", if (pos > 0) pos else -1L)
@@ -4751,17 +5036,23 @@ class PlayerActivity : ComponentActivity(), ModalHudHost {
      * label it 約 — an honest estimate, never dressed up as a
      * container value. 「—」 only when neither source exists.
      */
-    private fun videoBitrateText(vf: Format?): String {
-        if (vf != null && vf.bitrate > 0) return fmtBitrate(vf.bitrate)
-        if (!::player.isInitialized) return "—"
+    /** v1.13: numeric form of [videoBitrateText]'s sources (0 = unknown). */
+    private fun videoBitrateBps(vf: Format?): Int {
+        if (vf != null && vf.bitrate > 0) return vf.bitrate
+        if (!::player.isInitialized) return 0
         val size = playlist.getOrNull(player.currentMediaItemIndex)?.sizeBytes
             ?: playlist.getOrNull(epIndex)?.sizeBytes ?: 0L
         val durMs = player.duration
         if (size > 0 && durMs != C.TIME_UNSET && durMs > 0) {
-            val bps = (size * 8_000.0 / durMs).roundToInt()
-            if (bps > 0) return "约 " + fmtBitrate(bps)
+            return (size * 8_000.0 / durMs).roundToInt().coerceAtLeast(0)
         }
-        return "—"
+        return 0
+    }
+
+    private fun videoBitrateText(vf: Format?): String {
+        if (vf != null && vf.bitrate > 0) return fmtBitrate(vf.bitrate)
+        val bps = videoBitrateBps(vf)
+        return if (bps > 0) "约 " + fmtBitrate(bps) else "—"
     }
 
     /** Friendly channel-layout name for Format.channelCount. */
@@ -4902,6 +5193,7 @@ class PlayerActivity : ComponentActivity(), ModalHudHost {
     // ---------- v0.9: picture-in-picture ----------
 
     private fun enterPip() {
+        if (Prefs.isTv) return // TV: no PiP state machine (F17)
         if (!::player.isInitialized) return
         try {
             val vf = player.videoFormat
@@ -4952,7 +5244,7 @@ class PlayerActivity : ComponentActivity(), ModalHudHost {
         // exits never reach this callback, so closing stays closing.
         // PiP is a pure form change: no destroy path runs, progress
         // saving and episode transitions are untouched.
-        if (Prefs.pipEnabled(this) && Prefs.autoPipEnabled(this) &&
+        if (!Prefs.isTv && Prefs.pipEnabled(this) && Prefs.autoPipEnabled(this) &&
             ::player.isInitialized && player.isPlaying && !inPip && !bgPlayOn
         ) {
             enterPip()
@@ -4962,8 +5254,10 @@ class PlayerActivity : ComponentActivity(), ModalHudHost {
     // ---------- v0.9: background play ----------
 
     private fun toggleBackgroundPlay() {
+        if (Prefs.isTv) { toast("TV 版不支持后台播放"); return }
         bgPlayOn = !bgPlayOn
         if (bgPlayOn) {
+            requestNotificationPermission(this)
             BackgroundPlayService.start(this, videoTitle)
             bgServiceStarted = true
             toast("后台播放已开：切到别的 App 也会继续播，点通知可回到播放页")
@@ -5654,10 +5948,16 @@ class PlayerActivity : ComponentActivity(), ModalHudHost {
                     if (perfHudOn) updateHudText(snap)
                     if (fpsHudOn && ::fpsWindow.isInitialized) fpsWindow.tick()
                     if (infoOpen) refreshInfoText()
-                } else if (!perfHudOn && Prefs.showNetSpeed(this@PlayerActivity)) {
+                } else if ((!perfHudOn && Prefs.showNetSpeed(this@PlayerActivity)) ||
+                    // v1.13 (r24 C2): buffering verdict needs a live
+                    // rate even when no net-speed surface is shown.
+                    (player.playbackState == Player.STATE_BUFFERING && isNetworkItem())
+                ) {
                     val rate = withContext(Dispatchers.IO) { perf.sampleNetRate() }
                     pushNetRate(rate)
-                    netText.text = if (isNetworkItem()) "⬇ ${formatRate(netRateSmooth)}" else "本地播放"
+                    if (!perfHudOn && Prefs.showNetSpeed(this@PlayerActivity)) {
+                        netText.text = if (isNetworkItem()) "⬇ ${formatRate(netRateSmooth)}" else "本地播放"
+                    }
                 }
             }
         }
@@ -5719,6 +6019,7 @@ class PlayerActivity : ComponentActivity(), ModalHudHost {
             if (controlsLocked) return@Runnable
             if (mode == 0 && ::player.isInitialized && player.isPlaying) {
                 longPressed = true
+                longPressSpeedActive = true
                 speedBeforeLongPress = player.playbackParameters.speed
                 player.setPlaybackSpeed(2.0f)
                 showHint("2.0x 倍速播放中", sticky = true)
@@ -5834,6 +6135,7 @@ class PlayerActivity : ComponentActivity(), ModalHudHost {
                 gestureHandler.removeCallbacks(longPressRunnable)
                 if (longPressed) {
                     longPressed = false
+                    longPressSpeedActive = false
                     if (::player.isInitialized) player.setPlaybackSpeed(speedBeforeLongPress)
                 }
                 if (mode == 3 && ::player.isInitialized && player.duration > 0) {
@@ -5881,12 +6183,29 @@ class PlayerActivity : ComponentActivity(), ModalHudHost {
         // must not pause — the foreground service keeps the process alive.
         // Entering PiP can also surface as onPause and must not pause.
         if (::player.isInitialized && !bgPlayOn && !isInPictureInPictureMode) player.pause()
-        progressSnapshot()?.let { snap -> lifecycleScope.launch { writeProgress(snap) } }
+        progressSnapshot()?.let { snap ->
+            lifecycleScope.launch(kotlinx.coroutines.NonCancellable) {
+                try { writeProgress(snap) } catch (_: Exception) {}
+            }
+        }
         snapshotItemPref() // v0.11
         updateWifiLock() // v0.13: paused (or background-kept) — re-evaluate the locks
     }
 
     override fun onDestroy() {
+        // Bug-hunt TV F15: final progress write must outlive destroy.
+        progressSnapshot()?.let { snap ->
+            val appCtx = applicationContext
+            Thread {
+                try {
+                    kotlinx.coroutines.runBlocking {
+                        AppDb.get(appCtx).progressDao().upsert(snap)
+                    }
+                } catch (_: Exception) {}
+            }.start()
+        }
+        audioGuard?.stop()
+        audioGuard = null
         PlaybackActivityTracker.alive = (PlaybackActivityTracker.alive - 1).coerceAtLeast(0)
         GpuBoost.release(this) // v0.15.4: hand the GPU governor back
         disarmOpenDeadline() // v0.13.2: no deadline dialog past the grave

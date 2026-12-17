@@ -154,8 +154,15 @@ object PlayerDialogs {
             root.addView(grid, LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, h
             ))
+            if (com.haodaer.cinema.core.Prefs.isTv) grid.selector = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dp(a, 10).toFloat()
+                setColor(0x33F85A0C)
+                setStroke(dp(a, 3), 0xFFF85A0C.toInt())
+            }
             dlg.setOnShowListener {
-                if (checked in items.indices) grid.setSelection(checked)
+                grid.setSelection(if (checked in items.indices) checked else 0)
+                if (com.haodaer.cinema.core.Prefs.isTv) grid.requestFocus()
             }
         } else {
             val list = ListView(a).apply {
@@ -196,8 +203,15 @@ object PlayerDialogs {
             root.addView(list, LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, h
             ))
+            if (com.haodaer.cinema.core.Prefs.isTv) list.selector = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dp(a, 10).toFloat()
+                setColor(0x33F85A0C)
+                setStroke(dp(a, 3), 0xFFF85A0C.toInt())
+            }
             dlg.setOnShowListener {
-                if (checked in items.indices) list.setSelection(checked)
+                list.setSelection(if (checked in items.indices) checked else 0)
+                if (com.haodaer.cinema.core.Prefs.isTv) list.requestFocus()
             }
         }
         trackModal(a, dlg)
@@ -251,6 +265,7 @@ object PlayerDialogs {
             setTypeface(typeface, Typeface.BOLD)
             setPadding(dp(a, 14), dp(a, 8), dp(a, 4), dp(a, 4))
             setOnClickListener { dlg.dismiss() }
+            tvFocusable(10f)
         })
         root.addView(row)
         trackModal(a, dlg)
@@ -299,6 +314,7 @@ object PlayerDialogs {
                         dlg.dismiss()
                         action()
                     }
+                    tvFocusable(10f)
                 })
             }
             root.addView(row)

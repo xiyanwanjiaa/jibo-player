@@ -96,6 +96,8 @@ object CinemaThemes {
             0, "小极·原色",
             darkColorScheme(
                 primary = Color(0xFF2FBF8F), onPrimary = Color(0xFF06231A),
+                primaryContainer = Color(0xFF14532D), onPrimaryContainer = Color(0xFFC8F2DC),
+                secondaryContainer = Color(0xFF1E4D38), onSecondaryContainer = Color(0xFFB9EBD2),
                 secondary = Color(0xFF6FD3AE), onSecondary = Color(0xFF0A241B),
                 background = Color(0xFF07120D), onBackground = Color(0xFFEDF5F0),
                 surface = Color(0xFF11231A), onSurface = Color(0xFFEDF5F0),
@@ -109,6 +111,8 @@ object CinemaThemes {
             1, "小极·天蓝",
             darkColorScheme(
                 primary = Color(0xFF4C9AFF), onPrimary = Color(0xFFFFFFFF),
+                primaryContainer = Color(0xFF173A63), onPrimaryContainer = Color(0xFFD6E7FF),
+                secondaryContainer = Color(0xFF1D3A5F), onSecondaryContainer = Color(0xFFC9DEFF),
                 secondary = Color(0xFF7FB2F0), onSecondary = Color(0xFF0A1626),
                 background = Color(0xFF0A1120), onBackground = Color(0xFFF2F4F7),
                 surface = Color(0xFF131E33), onSurface = Color(0xFFF2F4F7),
@@ -122,6 +126,8 @@ object CinemaThemes {
             2, "小极·金黄",
             darkColorScheme(
                 primary = Color(0xFFF0B64C), onPrimary = Color(0xFF2A1D02),
+                primaryContainer = Color(0xFF5C4310), onPrimaryContainer = Color(0xFFFFE9BE),
+                secondaryContainer = Color(0xFF4D3A14), onSecondaryContainer = Color(0xFFFFE3B0),
                 secondary = Color(0xFFFFCE7A), onSecondary = Color(0xFF2A1D02),
                 background = Color(0xFF150F05), onBackground = Color(0xFFF7F1E3),
                 surface = Color(0xFF251A0B), onSurface = Color(0xFFF7F1E3),
@@ -135,6 +141,8 @@ object CinemaThemes {
             3, "小极·正红",
             darkColorScheme(
                 primary = Color(0xFFE5484D), onPrimary = Color(0xFFFFFFFF),
+                primaryContainer = Color(0xFF63181D), onPrimaryContainer = Color(0xFFFFDBD6),
+                secondaryContainer = Color(0xFF5C1F24), onSecondaryContainer = Color(0xFFFFD2CC),
                 secondary = Color(0xFFFF7A72), onSecondary = Color(0xFF2E0B0A),
                 background = Color(0xFF160709), onBackground = Color(0xFFF8EFEF),
                 surface = Color(0xFF271014), onSurface = Color(0xFFF8EFEF),
@@ -148,6 +156,8 @@ object CinemaThemes {
             4, "小极·粉红",
             darkColorScheme(
                 primary = Color(0xFFFF87B0), onPrimary = Color(0xFF2E0A1B),
+                primaryContainer = Color(0xFF66223D), onPrimaryContainer = Color(0xFFFFDCE8),
+                secondaryContainer = Color(0xFF5C2740), onSecondaryContainer = Color(0xFFFFD6E4),
                 secondary = Color(0xFFFFB3CC), onSecondary = Color(0xFF33101F),
                 background = Color(0xFF170810), onBackground = Color(0xFFFBEEF3),
                 surface = Color(0xFF291019), onSurface = Color(0xFFFBEEF3),
@@ -163,6 +173,8 @@ object CinemaThemes {
             5, "小极·银白",
             lightColorScheme(
                 primary = Color(0xFF1668C4), onPrimary = Color(0xFFFFFFFF),
+                primaryContainer = Color(0xFFCFE4FA), onPrimaryContainer = Color(0xFF0B3D6E),
+                secondaryContainer = Color(0xFFDCEBFA), onSecondaryContainer = Color(0xFF0B3D6E),
                 secondary = Color(0xFF4C9AFF), onSecondary = Color(0xFFFFFFFF),
                 background = Color(0xFFF6F7F9), onBackground = Color(0xFF14181D),
                 surface = Color(0xFFFFFFFF), onSurface = Color(0xFF14181D),
@@ -183,6 +195,8 @@ object CinemaThemes {
             6, "小极·纯黑",
             darkColorScheme(
                 primary = Color(0xFF6E6E6E), onPrimary = Color(0xFFFFFFFF),
+                primaryContainer = Color(0xFF3A3A3A), onPrimaryContainer = Color(0xFFF2F2F2),
+                secondaryContainer = Color(0xFF2E2E2E), onSecondaryContainer = Color(0xFFF2F2F2),
                 secondary = Color(0xFFBDBDBD), onSecondary = Color(0xFF000000),
                 background = Color(0xFF000000), onBackground = Color(0xFFF2F2F2),
                 surface = Color(0xFF141414), onSurface = Color(0xFFF2F2F2),
@@ -197,15 +211,22 @@ object CinemaThemes {
 
     /** The theme picker's avatar per theme — the mascot recoloured
      * into the theme colour. Asset paths under theme_avatars/. */
-    fun avatarAsset(id: Int): String? = when (id) {
-        0 -> "theme_avatars/xiaoji-yuanse.webp"    // 小极·原色
-        1 -> "theme_avatars/xiaoji-tianlan.webp"   // 小极·天蓝
-        2 -> "theme_avatars/xiaoji-jinhuang.webp"  // 小极·金黄
-        3 -> "theme_avatars/xiaoji-zhenghong.webp" // 小极·正红
-        4 -> "theme_avatars/xiaoji-fenhong.webp"   // 小极·粉红
-        5 -> "theme_avatars/xiaoji-yinbai.webp"    // 小极·银白
-        6 -> "theme_avatars/xiaoji-chunhei.webp"   // 小极·纯黑
-        else -> null
+    fun avatarAsset(id: Int): String? {
+        // TV 专属（2026-12-16 用户定）：TV 版单主题原色青绿，
+        // 其余六套素材不进 TV 包，id 一律落回原色。
+        if (Prefs.isTv) return "theme_avatars_tv/xiaoji-yuanse.webp"
+        val dir = "theme_avatars"
+        val name = when (id) {
+            0 -> "xiaoji-yuanse.webp"
+            1 -> "xiaoji-tianlan.webp"
+            2 -> "xiaoji-jinhuang.webp"
+            3 -> "xiaoji-zhenghong.webp"
+            4 -> "xiaoji-fenhong.webp"
+            5 -> "xiaoji-yinbai.webp"
+            6 -> "xiaoji-chunhei.webp"
+            else -> return null
+        }
+        return "$dir/$name"
     }
 
     /** The theme's bundled wallpaper — same colour set and naming
@@ -213,15 +234,21 @@ object CinemaThemes {
      * for UI legibility. Shown behind the main tab pages ONLY while
      * the user has no custom wallpaper of their own; a custom pick
      * always wins and clearing it returns to following the theme. */
-    fun wallpaperAsset(id: Int): String? = when (id) {
-        0 -> "theme_wallpapers/xiaoji-yuanse.webp"
-        1 -> "theme_wallpapers/xiaoji-tianlan.webp"
-        2 -> "theme_wallpapers/xiaoji-jinhuang.webp"
-        3 -> "theme_wallpapers/xiaoji-zhenghong.webp"
-        4 -> "theme_wallpapers/xiaoji-fenhong.webp"
-        5 -> "theme_wallpapers/xiaoji-yinbai.webp"
-        6 -> "theme_wallpapers/xiaoji-chunhei.webp"
-        else -> null
+    fun wallpaperAsset(id: Int): String? {
+        // TV 专属：同 avatarAsset，单主题原色青绿。
+        if (Prefs.isTv) return "theme_wallpapers_tv/xiaoji-yuanse.webp"
+        val dir = "theme_wallpapers"
+        val name = when (id) {
+            0 -> "xiaoji-yuanse.webp"
+            1 -> "xiaoji-tianlan.webp"
+            2 -> "xiaoji-jinhuang.webp"
+            3 -> "xiaoji-zhenghong.webp"
+            4 -> "xiaoji-fenhong.webp"
+            5 -> "xiaoji-yinbai.webp"
+            6 -> "xiaoji-chunhei.webp"
+            else -> return null
+        }
+        return "$dir/$name"
     }
 }
 
@@ -284,7 +311,8 @@ fun themedAvatarBitmap(context: android.content.Context): android.graphics.Bitma
  * per theme slot, the 原色 slot keeping the original asset. A
  * variant that fails to decode falls back to the original face. */
 fun loadingChibiBitmap(context: android.content.Context): android.graphics.Bitmap? {
-    val asset = when (Prefs.themeId(context)) {
+    // TV 专属：单主题，加载小极恒原色（六色变体不进 TV 包）。
+    val asset = when (if (Prefs.isTv) 0 else Prefs.themeId(context)) {
         1 -> "loading_chibi_tianlan.webp"   // 小极·天蓝
         2 -> "loading_chibi_jinhuang.webp"  // 小极·金黄
         3 -> "loading_chibi_zhenghong.webp" // 小极·正红

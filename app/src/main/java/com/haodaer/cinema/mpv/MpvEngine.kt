@@ -557,7 +557,7 @@ class MpvEngine {
         if (!inited) return
         completionFired = false
         try {
-            b.command("seek", String.format("%.3f", ms / 1000.0), "absolute")
+            b.command("seek", String.format(java.util.Locale.US, "%.3f", ms / 1000.0), "absolute")
         } catch (_: Throwable) {
         }
     }
@@ -874,7 +874,10 @@ class MpvEngine {
             0
         }
         if (n <= 0) return emptyList()
-        return (0 until n).mapNotNull { i ->
+        // Bug-hunt C9: cap like trackInfo — a malformed container
+        // reporting a huge chapter-count must not spin reading
+        // native properties forever.
+        return (0 until minOf(n, 512)).mapNotNull { i ->
             val t = try {
                 b.getPropertyDouble("chapter-list/$i/time")
             } catch (_: Throwable) {
@@ -1067,8 +1070,12 @@ class MpvEngine {
             val b = bridge ?: return emptyArray()
             if (!inited) return emptyArray()
             return try {
-                val count = b.getPropertyDouble("track-list/count").toInt()
-                if (count <= 0 || count > 64) return emptyArray()
+                val rawCount = b.getPropertyDouble("track-list/count").toInt()
+                if (rawCount <= 0) return emptyArray()
+                // Bug-hunt F20: truncate at a sane ceiling instead
+                // of returning nothing — a many-track file used to
+                // lose its whole track panel past 64 tracks.
+                val count = minOf(rawCount, 256)
                 val containerFps = b.getPropertyDouble("container-fps")
                 val pixFmt = b.getPropertyString("video-params/pixelformat")
                 val out = ArrayList<MpvTrackInfo>(count)
@@ -1093,7 +1100,7 @@ class MpvEngine {
                                 map[FMT_FRAME_RATE] =
                                     if (containerFps == containerFps.toLong().toDouble())
                                         "${containerFps.toLong()} fps"
-                                    else String.format("%.2f fps", containerFps)
+                                    else String.format(java.util.Locale.US, "%.2f fps", containerFps)
                             }
                             pixFmt?.let { map[FMT_PIX_FMT] = it }
                         }
@@ -1156,7 +1163,7 @@ class MpvEngine {
     }
 
     private fun fmtBitrate(bps: Long): String = when {
-        bps >= 1_000_000 -> String.format("%.1f Mbps", bps / 1_000_000.0)
+        bps >= 1_000_000 -> String.format(java.util.Locale.US, "%.1f Mbps", bps / 1_000_000.0)
         bps >= 1_000 -> "${bps / 1_000} kbps"
         else -> "$bps bps"
     }

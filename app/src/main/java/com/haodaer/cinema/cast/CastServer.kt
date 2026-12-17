@@ -195,7 +195,7 @@ class DavRangeSource(
                 }
             }
         } catch (e: Exception) {
-            DiagLog.log("投屏", "WebDAV 探测失败：${e.message}")
+            DiagLog.log("投屏", "WebDAV 探测失败：${redactUrlSecrets(e.message)}")
         }
         return -1L
     }
@@ -294,7 +294,10 @@ class CastServer(
 
     fun startServer() {
         start(SOCKET_READ_TIMEOUT, true)
-        DiagLog.log("投屏", "代理服务已启动 :$listeningPort$videoPath")
+        // S8/D4: the token is a bearer credential for this
+        // session and the diag log is exportable — log the port
+        // and path shape only, never the token itself.
+        DiagLog.log("投屏", "代理服务已启动 :$listeningPort/m/***/movie")
     }
 
     override fun serve(session: IHTTPSession): Response {
@@ -310,7 +313,11 @@ class CastServer(
                 else -> notFound()
             }
         } catch (e: Exception) {
-            DiagLog.log("投屏", "代理请求异常 ${session.method} $uri：${e.message}")
+            DiagLog.log(
+                "投屏",
+                "代理请求异常 ${session.method} ${redactCastUri(uri)}：" +
+                    redactUrlSecrets(e.message)
+            )
             newFixedLengthResponse(
                 Response.Status.INTERNAL_ERROR, "text/plain", "error"
             )
@@ -419,3 +426,19 @@ class CastServer(
         return longArrayOf(start, end)
     }
 }
+
+/** S8/D4 log hygiene: cast proxy paths carry the session token
+ * (/m/<token>/..., /s/<token>/...) and upstream URLs may carry
+ * userinfo passwords. Neither may reach the exportable diag log. */
+internal fun redactCastUri(uri: String): String {
+    val path = uri.substringBefore('?')
+    val segs = path.split('/')
+    return if (segs.size >= 3 && (segs[1] == "m" || segs[1] == "s")) {
+        "/" + segs[1] + "/***/" + segs.drop(3).joinToString("/")
+    } else {
+        redactUrlSecrets(path).take(120)
+    }
+}
+
+internal fun redactUrlSecrets(text: String?): String =
+    (text ?: "").replace(Regex("://[^/@\\s]+@"), "://***@").take(300)

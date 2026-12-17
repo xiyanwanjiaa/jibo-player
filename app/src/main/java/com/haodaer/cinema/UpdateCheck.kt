@@ -24,6 +24,10 @@ import java.net.URL
  * versionCode advance in lockstep (142 ↔ 0.16.2, 144 ↔ 0.16.3),
  * so the segment order is the versionCode order.
  *
+ * Privacy note (bug-hunt F22): this IS a network call at startup
+ * (GitHub only, no identifiers, no download) — product copy must
+ * list it alongside poster/subtitle/cast traffic.
+ *
  * 「忽略这个版本」: the About page stores the ignored tag via
  * Prefs.setIgnoredUpdateTag; that exact version never prompts
  * again, a newer one does.
@@ -33,14 +37,14 @@ object UpdateCheck {
         "https://github.com/xiyanwanjiaa/jibo-player/releases.atom"
     const val REPO_URL = "https://github.com/xiyanwanjiaa/jibo-player"
 
-    @Volatile
-    private var running = false
+    private val running = java.util.concurrent.atomic.AtomicBoolean(false)
 
-    fun releaseUrl(tag: String): String = "$REPO_URL/releases/tag/$tag"
+    fun releaseUrl(tag: String): String =
+        "$REPO_URL/releases/tag/" +
+            java.net.URLEncoder.encode(tag, "UTF-8").replace("+", "%20")
 
     fun checkAtStartup(context: Context) {
-        if (running) return
-        running = true
+        if (!running.compareAndSet(false, true)) return
         val appContext = context.applicationContext
         CoroutineScope(Dispatchers.IO).launch {
             try {
@@ -49,7 +53,18 @@ object UpdateCheck {
                 conn.readTimeout = 8_000
                 conn.instanceFollowRedirects = true
                 conn.setRequestProperty("User-Agent", "JiboPlayer-UpdateCheck")
-                val text = conn.inputStream.bufferedReader().use { it.readText() }
+                // Capped read: a hostile/broken feed cannot OOM us.
+                val text = conn.inputStream.use { input ->
+                    val buf = ByteArray(256 * 1024)
+                    var total = 0
+                    while (total < buf.size) {
+                        val n = input.read(buf, total, buf.size - total)
+                        if (n < 0) break
+                        total += n
+                    }
+                    String(buf, 0, total, Charsets.UTF_8)
+                }
+                conn.disconnect()
                 val parsed = parseLatest(text)
                 if (parsed != null) {
                     Prefs.setUpdateLatest(appContext, parsed.first, parsed.second)
@@ -57,7 +72,7 @@ object UpdateCheck {
             } catch (_: Exception) {
                 // Silent by design — see the class doc.
             } finally {
-                running = false
+                running.set(false)
             }
         }
     }

@@ -24,8 +24,10 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.itemsIndexed
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.border
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -83,12 +85,21 @@ import kotlinx.coroutines.withContext
 @Composable
 fun PosterImage(item: VideoItem, sources: List<MediaSource>, modifier: Modifier) {
     val context = LocalContext.current
-    var file by remember(item.uri) { mutableStateOf(CoverArt.cachedFile(context, item)) }
-    LaunchedEffect(item.uri) {
-        // v0.12.1: guarded — poster resolution already fails soft inside
-        // CoverArt; this is belt-and-braces for the composition-adjacent path.
-        if (file == null) {
-            file = try { CoverArt.resolve(context, item, sources) } catch (_: Exception) { null }
+    // E2/TV F20: identity is (sourceId, uri, modified) — same uri
+    // from another source or a changed file must not inherit the
+    // old cell's poster; the cache stat runs off the main thread
+    // instead of during composition.
+    var file by remember(item.sourceId, item.uri, item.modified) {
+        mutableStateOf<java.io.File?>(null)
+    }
+    LaunchedEffect(item.sourceId, item.uri, item.modified) {
+        try {
+            file = withContext(Dispatchers.IO) { CoverArt.cachedFile(context, item) }
+                ?: CoverArt.resolve(context, item, sources)
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            file = null
         }
     }
     // v0.15.28: posters fade in over the placeholder instead of
@@ -219,7 +230,7 @@ fun HomeScreen(
 ) {
     val tablet = LocalTabletMode.current
     val form = LocalWideForm.current
-    val byUri = items.associateBy { it.uri }
+    val byUri = remember(items) { items.associateBy { it.uri } }
     var filter by remember { mutableIntStateOf(savedFilters[scrollKey] ?: FILTER_ALL) }
     val gridState = rememberLazyGridState(savedScroll[scrollKey]?.first ?: 0, savedScroll[scrollKey]?.second ?: 0)
     DisposableEffect(Unit) {
@@ -233,7 +244,9 @@ fun HomeScreen(
     // freshly scanned 26-episode series used to fill the whole grid
     // with cards titled "11", "12", "26"…. Movies stay individual;
     // a show sorts by its newest episode's mtime.
-    val recent: List<HomeEntry> = run {
+    // E1: derived lists are remembered on their inputs instead of
+    // re-filtering/grouping/sorting the whole library per recompose.
+    val recent: List<HomeEntry> = remember(items, filter, favorites, watchedOv, progressAll, ratings) {
         val movies = filterMovies(
             items.filter { it.kind != Kind.EPISODE }, filter, favorites, watchedOv, progressAll, ratings
         ).map { HomeEntry(it, it.title, yearOf(it.title), it.modified, null) }
@@ -244,7 +257,7 @@ fun HomeScreen(
         }
         (movies + shows).sortedByDescending { it.sortKey }.take(30)
     }
-    Column(Modifier.fillMaxSize().padding(horizontal = 20.dp)) {
+    Column(Modifier.fillMaxSize().padding(horizontal = pageSidePadding())) {
         Spacer(Modifier.height(20.dp))
         Row(verticalAlignment = Alignment.CenterVertically) {
             // v0.14.1: the slogan rode next to the title,
@@ -268,8 +281,9 @@ fun HomeScreen(
                 }
                 Spacer(Modifier.width(10.dp))
                 Column {
-                    Text("极播", color = MaterialTheme.colorScheme.onSurface, fontSize = 26.sp, fontWeight = FontWeight.Bold)
-                    Text(
+                    Text(if (Prefs.isTv) "极播 TV 版" else "极播", color = MaterialTheme.colorScheme.onSurface, fontSize = 26.sp, fontWeight = FontWeight.Bold)
+                    // TV 减法：标语行隐藏，货架提前一屏（TV-DESIGN.md）。
+                    if (!Prefs.isTv) Text(
                         "一触即播，丝滑自在，快如闪电！",
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         fontSize = 12.sp
@@ -278,7 +292,7 @@ fun HomeScreen(
             }
             // Full-library search entry (v0.11) — top-right of the home tab.
             Box(
-                Modifier.size(40.dp).clip(RoundedCornerShape(50)).background(MaterialTheme.colorScheme.surfaceVariant)
+                Modifier.size(40.dp).tvFocusRing(RoundedCornerShape(50)).clip(RoundedCornerShape(50)).background(MaterialTheme.colorScheme.surfaceVariant)
                     .clickable { onOpenSearch() },
                 contentAlignment = Alignment.Center
             ) {
@@ -287,7 +301,7 @@ fun HomeScreen(
             Spacer(Modifier.width(10.dp))
             // v0.14 (F): 添加 entry, same flat round-button language.
             Box(
-                Modifier.size(40.dp).clip(RoundedCornerShape(50)).background(MaterialTheme.colorScheme.primary)
+                Modifier.size(40.dp).tvFocusRing(RoundedCornerShape(50)).clip(RoundedCornerShape(50)).background(MaterialTheme.colorScheme.primary)
                     .clickable { onAdd() },
                 contentAlignment = Alignment.Center
             ) {
@@ -298,7 +312,10 @@ fun HomeScreen(
             Spacer(Modifier.height(16.dp))
             LinearProgressIndicator(Modifier.fillMaxWidth(), color = MaterialTheme.colorScheme.primary)
         }
-        val cont = progress.mapNotNull { p -> byUri[p.uri]?.let { it to p } }
+        val cont = remember(progress, byUri) {
+            progress.mapNotNull { p -> byUri[p.uri]?.let { it to p } }
+                .distinctBy { it.first.sourceId + "|" + it.first.uri }
+        }
         if (cont.isNotEmpty()) {
             Spacer(Modifier.height(24.dp))
             Text("继续观看", color = MaterialTheme.colorScheme.onSurface, fontSize = 19.sp, fontWeight = FontWeight.Bold)
@@ -307,8 +324,8 @@ fun HomeScreen(
                 // v0.12.2: stable keys on every lazy container whose
                 // dataset a rescan swaps wholesale (empty <-> populated):
                 // identity survives the swap instead of pure positions.
-                items(cont, key = { it.first.uri }) { (item, p) ->
-                    Column(Modifier.width(250.dp).clickable { onPlay(item) }) {
+                itemsIndexed(cont, key = { i, e -> "$i:${e.first.sourceId}|${e.first.uri}" }) { _, (item, p) ->
+                    Column(Modifier.width(250.dp).tvFocusRing(RoundedCornerShape(16.dp)).clickable { onPlay(item) }) {
                         Box(Modifier.fillMaxWidth().height(140.dp).clip(RoundedCornerShape(16.dp))) {
                             PosterImage(item, sources, Modifier.fillMaxSize())
                             Icon(Icons.Filled.PlayArrow, contentDescription = null, tint = Color.White,
@@ -350,7 +367,7 @@ fun HomeScreen(
             EmptyHint(Icons.Filled.Movie, "这个筛选下没有条目。")
         }
         LazyVerticalGrid(state = gridState, columns = posterGridCells(tablet, form), horizontalArrangement = Arrangement.spacedBy(12.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
-            items(recent, key = { it.item.uri }) { entry ->
+            itemsIndexed(recent, key = { i, e -> "$i:${e.item.sourceId}|${e.item.uri}" }) { _, entry ->
                 val item = entry.item
                 val show = entry.show
                 BadgedPoster(
@@ -433,11 +450,13 @@ fun MovieScreen(
     // v0.14.4: sort key + direction persist per page (Prefs).
     var sort by remember { mutableIntStateOf(Prefs.pageSort(context, "movie").first) }
     var sortAsc by remember { mutableStateOf(Prefs.pageSort(context, "movie").second) }
-    val shown = sortMovies(
-        context, filterMovies(movies, filter, favorites, watchedOv, progressAll, ratings),
-        sort, ratings, durations, sortAsc
-    )
-    Column(Modifier.fillMaxSize().padding(horizontal = 20.dp)) {
+    val shown = remember(movies, filter, favorites, watchedOv, progressAll, ratings, sort, sortAsc, durations) {
+        sortMovies(
+            context, filterMovies(movies, filter, favorites, watchedOv, progressAll, ratings),
+            sort, ratings, durations, sortAsc
+        )
+    }
+    Column(Modifier.fillMaxSize().padding(horizontal = pageSidePadding())) {
         Spacer(Modifier.height(20.dp))
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text("电影", color = MaterialTheme.colorScheme.onSurface, fontSize = 24.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
@@ -475,7 +494,7 @@ fun MovieScreen(
             }
         }
         LazyVerticalGrid(state = gridState, columns = posterGridCells(tablet, form), horizontalArrangement = Arrangement.spacedBy(12.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
-            items(shown, key = { it.uri }) { item ->
+            itemsIndexed(shown, key = { i, item -> "$i:${item.sourceId}|${item.uri}" }) { _, item ->
                 BadgedPoster(
                     item = item, sources = sources,
                     watched = watchedOf(item, watchedOv, progressAll),
@@ -526,11 +545,13 @@ fun ShowScreen(
     // v0.14.4: sort key + direction persist per page (Prefs).
     var sort by remember { mutableIntStateOf(Prefs.pageSort(context, "show").first) }
     var sortAsc by remember { mutableStateOf(Prefs.pageSort(context, "show").second) }
-    val shown = sortShows(
-        context, filterShows(groupShows(episodes), filter, favorites, watchedOv, progressAll, ratings),
-        sort, ratings, durations, sortAsc
-    )
-    Column(Modifier.fillMaxSize().padding(horizontal = 20.dp)) {
+    val shown = remember(episodes, filter, favorites, watchedOv, progressAll, ratings, sort, sortAsc, durations) {
+        sortShows(
+            context, filterShows(groupShows(episodes), filter, favorites, watchedOv, progressAll, ratings),
+            sort, ratings, durations, sortAsc
+        )
+    }
+    Column(Modifier.fillMaxSize().padding(horizontal = pageSidePadding())) {
         Spacer(Modifier.height(20.dp))
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text("剧集", color = MaterialTheme.colorScheme.onSurface, fontSize = 24.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
@@ -568,7 +589,7 @@ fun ShowScreen(
             }
         }
         LazyVerticalGrid(state = gridState, columns = posterGridCells(tablet, form), horizontalArrangement = Arrangement.spacedBy(12.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
-            items(shown, key = { it.key }) { show ->
+            itemsIndexed(shown, key = { i, show -> "$i:${show.key}" }) { _, show ->
                 BadgedPoster(
                     item = show.rep, sources = sources,
                     watched = showWatched(show, watchedOv, progressAll),

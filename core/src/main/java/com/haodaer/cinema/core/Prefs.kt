@@ -5,6 +5,15 @@ import android.media.MediaCodec
 import android.net.Uri
 
 object Prefs {
+    /** TV 版运行时标志（:tv 模块，私有自用）：CinemaApp 按包名
+     * 置位（com.haodaer.cinema.tv），TvMainActivity 再置一次。
+     * 只活在进程内、不落盘；手机版恒 false，行为零变化。
+     * TV 口径（2026-12-09 用户定）：宽屏布局强制开（见
+     * [tabletMode]）、不设超分（见 [mpvSuperRes]，入口亦隐藏）、
+     * 臻彩默认开（见 [mpvEnhance]）——电视/盒子 SoC/GPU 弱，
+     * Anime4K 超分链会卡，臻彩是轻量单遍着色器。 */
+    @Volatile var isTv: Boolean = false
+
     private const val NAME = "cinema_prefs"
     private const val KEY_FOLDER = "folder_uri"
     private const val KEY_LANDSCAPE = "player_landscape"
@@ -205,14 +214,18 @@ object Prefs {
 
     /** UI theme: index into CinemaThemes.all; 0 = 小极·原色 (default).
      *
-     * 1.0 (open-source release): the theme roster changed from the
-     * pre-1.0 character-named set to the 小极 colour set, and two
-     * slots swapped places (blue/green at 0/1, light/black at 5/6).
-     * One-time remap: a selection saved by a pre-1.0 build is carried
+     * v0.16.4: the theme roster changed from the pre-1.0
+     * character-named set to the 小极 colour set, and two slots
+     * swapped places (blue/green at 0/1, light/black at 5/6).
+     * One-time remap: a selection saved by a pre-change build is carried
      * to the slot that now holds the same colour family, so the
      * user's chosen look survives the rename. Runs at most once;
      * fresh installs (no stored id) just mark it done. */
     fun themeId(context: Context): Int {
+        // TV 专属（2026-12-16 用户定）：TV 版砍多主题，只留
+        // 原色青绿一套——旧版选过别的颜色、或备份导入带进来的
+        // theme_id 在 TV 上一律落回 0，主题选择入口亦隐藏。
+        if (isTv) return 0
         val prefs = SecurePrefs.get(context)
         if (!prefs.getBoolean(KEY_THEME_OSS_REMAP, false)) {
             val edit = prefs.edit().putBoolean(KEY_THEME_OSS_REMAP, true)
@@ -230,6 +243,7 @@ object Prefs {
     }
 
     fun setThemeId(context: Context, value: Int) {
+        if (isTv) return // TV 专属：单主题，不接受改选（见 themeId）
         SecurePrefs.get(context).edit()
             .putInt(KEY_THEME_ID, value.coerceIn(0, 6)).apply()
     }
@@ -271,7 +285,9 @@ object Prefs {
 
     /** Auto-enter picture-in-picture on Home press while playing (v0.9, default off). */
     fun pipEnabled(context: Context): Boolean =
-        SecurePrefs.get(context).getBoolean(KEY_PIP, false)
+        // D13: TV has no PiP surface; the gate lives at the read
+        // layer so an imported phone backup cannot arm it.
+        !isTv && SecurePrefs.get(context).getBoolean(KEY_PIP, false)
 
     fun setPipEnabled(context: Context, value: Boolean) {
         SecurePrefs.get(context).edit()
@@ -442,7 +458,9 @@ object Prefs {
      * rooted). Default ON; the su prompt itself only ever appears on
      * first HUD/info use — never at launch. */
     fun rootPerfEnabled(context: Context): Boolean =
-        SecurePrefs.get(context).getBoolean("root_perf", true)
+        // D13: no root probing on TV (su prompt is not remote-
+        // operable); imported root_perf=true stays inert.
+        !isTv && SecurePrefs.get(context).getBoolean("root_perf", true)
 
     fun setRootPerfEnabled(context: Context, on: Boolean) {
         SecurePrefs.get(context).edit()
@@ -464,7 +482,7 @@ object Prefs {
      * Home / app switch while playing. Default ON. The manual PiP
      * chip and the master 画中画 switch are unaffected. */
     fun autoPipEnabled(context: Context): Boolean =
-        SecurePrefs.get(context).getBoolean("auto_pip", true)
+        !isTv && SecurePrefs.get(context).getBoolean("auto_pip", true)
 
     fun setAutoPipEnabled(context: Context, on: Boolean) {
         SecurePrefs.get(context).edit()
@@ -536,8 +554,11 @@ object Prefs {
      * the NEXT player open, never mid-playback.
      */
     fun kernel(context: Context): Int =
+        // TV 版默认 MPV（0.1.7-tv 用户定：臻彩在 MPV 上跑，
+        // 电视默认就走画质内核）；只改未选过的新装默认，
+        // 手动选过内核的落盘值照旧尊重。手机版默认 Exo 不变。
         SecurePrefs.get(context)
-            .getInt(KEY_KERNEL, 0).coerceIn(0, 2)
+            .getInt(KEY_KERNEL, if (isTv) 2 else 0).coerceIn(0, 2)
 
     fun setKernel(context: Context, value: Int) {
         SecurePrefs.get(context).edit()
@@ -550,7 +571,9 @@ object Prefs {
      * 超分 chip state, persisted across plays. Default off — the CNN
      * shader chain costs real GPU on every frame. */
     fun mpvSuperRes(context: Context): Boolean =
-        SecurePrefs.get(context)
+        // TV 版恒关：不设超分（入口隐藏只是表象，这里是总闸，
+        // 备份导入带进来的超分开态也压得住）。
+        !isTv && SecurePrefs.get(context)
             .getBoolean(KEY_MPV_SUPER_RES, false)
 
     fun setMpvSuperRes(context: Context, on: Boolean) {
@@ -566,8 +589,9 @@ object Prefs {
      * clears the other pref; the two shader sets never compose.
      * Default off. */
     fun mpvEnhance(context: Context): Boolean =
+        // TV 版默认开（用户手动关过则尊重落盘值）；手机版默认关。
         SecurePrefs.get(context)
-            .getBoolean(KEY_MPV_ENHANCE, false)
+            .getBoolean(KEY_MPV_ENHANCE, isTv)
 
     fun setMpvEnhance(context: Context, on: Boolean) {
         SecurePrefs.get(context).edit()
@@ -580,8 +604,10 @@ object Prefs {
      * sliders — 0 通用 (vibrance 0.22 / S 0.05 / CAS 0.5),
      * 1 动漫 (0.30 / 0.05 / 0.65), 2 真人 (0.15 / 0.08 / 0.45). */
     fun mpvEnhanceTier(context: Context): Int =
+        // TV 版臻彩默认档动漫（0.1.7-tv 用户定），手动选过
+        // 档位的尊重落盘值；手机版默认通用不变。
         SecurePrefs.get(context)
-            .getInt(KEY_MPV_ENHANCE_TIER, 0)
+            .getInt(KEY_MPV_ENHANCE_TIER, if (isTv) 1 else 0)
 
     fun setMpvEnhanceTier(context: Context, tier: Int) {
         SecurePrefs.get(context).edit()
@@ -758,7 +784,11 @@ object Prefs {
      * fallback when the v2 surface is missing. Still the one user-
      * approved exception to the root read-only rule. */
     fun gpuBoost(context: Context): Boolean =
-        SecurePrefs.get(context)
+        // D13: GPU scheduling is phone-only; on TV the stored value
+        // (e.g. from a phone backup) must never engage su writes
+        // with no UI to turn it off. Same read-layer gate as
+        // mpvSuperRes.
+        !isTv && SecurePrefs.get(context)
             .getBoolean(KEY_GPU_BOOST, false)
 
     fun setGpuBoost(context: Context, on: Boolean) {
@@ -791,7 +821,7 @@ object Prefs {
      * Same user-approved write-domain amendment as gpuBoost,
      * extended to the GPU-frequency knobs of gpufreq/GED. */
     fun gpuMax(context: Context): Boolean =
-        SecurePrefs.get(context)
+        !isTv && SecurePrefs.get(context)
             .getBoolean(KEY_GPU_MAX, false)
 
     fun setGpuMax(context: Context, on: Boolean) {
@@ -1065,7 +1095,9 @@ object Prefs {
      */
     fun wallpaperBlurLevel(context: Context): Int =
         SecurePrefs.get(context)
-            .getInt(KEY_WALLPAPER_BLUR, 2).coerceIn(0, 3)
+            // TV 版（2026-12-15 用户定）：主题模糊默认不开，清晰
+            // 原图＋压暗保对比；设置保留可调。手机版默认中不变。
+            .getInt(KEY_WALLPAPER_BLUR, if (isTv) 0 else 2).coerceIn(0, 3)
 
     fun setWallpaperBlurLevel(context: Context, value: Int) {
         SecurePrefs.get(context).edit()
@@ -1101,7 +1133,9 @@ object Prefs {
      * shell (CinemaRoot) owns the live state; this pref is just
      * its persistence. */
     fun tabletMode(context: Context): Boolean =
-        SecurePrefs.get(context).getBoolean(KEY_TABLET_MODE, false)
+        // TV 版强制宽屏（横屏货架＋侧边导航即 TV 底座形态）；
+        // 设置页开关在 TV 上拨不动这个总闸。
+        isTv || SecurePrefs.get(context).getBoolean(KEY_TABLET_MODE, false)
 
     fun setTabletMode(context: Context, on: Boolean) {
         SecurePrefs.get(context).edit()

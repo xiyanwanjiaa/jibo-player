@@ -150,8 +150,14 @@ object CastSession {
                 factory
             }
             itemUri.startsWith("http") -> {
+                // S9/D5: credentials only for an exact origin +
+                // path-segment match. String-prefix matching sent
+                // 192.168.1.1's Basic auth to 192.168.1.10; among
+                // exact matches the longest root path wins (the
+                // most specific source).
                 val source = Sources.load(app)
-                    .firstOrNull { itemUri.startsWith(it.root) }
+                    .filter { sourceMatchesItem(it.root, itemUri) }
+                    .maxByOrNull { Uri.parse(it.root).pathSegments.size }
                 val factory: () -> CastRangeSource? = {
                     DavRangeSource(itemUri, source?.basicAuth())
                 }
@@ -219,7 +225,7 @@ object CastSession {
         val app = context.applicationContext
         stopInternal()
         val factory = backendFactory(context, itemUri) ?: run {
-            DiagLog.log("投屏", "无法为该条目建立代理：$itemUri")
+            DiagLog.log("投屏", "无法为该条目建立代理：${redactUrlSecrets(itemUri.substringBefore('?'))}")
             return@withContext false
         }
         val probe = probeItem(context, itemUri)
@@ -278,7 +284,8 @@ object CastSession {
             durationMs = 0,
             volume = null
         )
-        DiagLog.log("投屏", "已投屏到「${dev.name}」：$title（$videoUrl）")
+        // S8/D4: videoUrl embeds the session token — never log it.
+        DiagLog.log("投屏", "已投屏到「${dev.name}」：$title")
         startPolling(app)
         // Volume capability is probed once — the slider only
         // appears when the renderer actually answers.
@@ -407,8 +414,33 @@ object CastSession {
     }
 
     private fun randomToken(): String {
+        // D4: 24 chars over a 31-symbol alphabet ≈ 119 bits (was
+        // 8 chars ≈ 40 bits, enumerable on the LAN with no rate
+        // limit while a session is live).
         val alphabet = "abcdefghjkmnpqrstuvwxyz23456789"
         val rnd = java.security.SecureRandom()
-        return buildString { repeat(8) { append(alphabet[rnd.nextInt(alphabet.length)]) } }
+        return buildString { repeat(24) { append(alphabet[rnd.nextInt(alphabet.length)]) } }
+    }
+
+    /** Exact credential-scope match (S9/D5): same scheme, host
+     * and effective port, and the root's path segments are a
+     * segment-boundary prefix of the item's. Userinfo in either
+     * URL is ignored for matching (credentials come from the
+     * source's fields, and only ever go to this exact origin). */
+    private fun sourceMatchesItem(root: String, itemUri: String): Boolean {
+        val r = Uri.parse(root)
+        val i = Uri.parse(itemUri)
+        val rScheme = r.scheme?.lowercase() ?: return false
+        if (rScheme != "http" && rScheme != "https") return false
+        if (rScheme != i.scheme?.lowercase()) return false
+        val rHost = r.host?.lowercase() ?: return false
+        if (rHost != i.host?.lowercase()) return false
+        fun effPort(u: Uri): Int =
+            if (u.port > 0) u.port else if (u.scheme == "https") 443 else 80
+        if (effPort(r) != effPort(i)) return false
+        val rSegs = r.pathSegments
+        val iSegs = i.pathSegments
+        if (rSegs.size > iSegs.size) return false
+        return rSegs.indices.all { rSegs[it] == iSegs[it] }
     }
 }

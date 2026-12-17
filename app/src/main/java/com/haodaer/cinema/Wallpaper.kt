@@ -66,12 +66,19 @@ object Wallpaper {
             val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
             resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
             if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
-                // Not a decodable bitmap stream (rare picker edge) —
-                // fall back to a verbatim byte copy; Coil will still
-                // render anything image-like from it.
+                // Bug-hunt F21: the verbatim-copy fallback is capped
+                // and magic-checked — picking a huge file or a
+                // non-image must not fill filesDir or replace the
+                // wallpaper with garbage.
                 resolver.openInputStream(uri)?.use { input ->
-                    FileOutputStream(tmp).use { out -> input.copyTo(out) }
+                    FileOutputStream(tmp).use { out ->
+                        IoCaps.copyCapped(input, out, 32L * 1024 * 1024)
+                    }
                 } ?: return false
+                if (!IoCaps.fileHasImageMagic(tmp)) {
+                    tmp.delete()
+                    return false
+                }
             } else {
                 var sample = 1
                 while (maxOf(bounds.outWidth, bounds.outHeight) / (sample * 2) >= MAX_SIDE) sample *= 2
@@ -113,8 +120,19 @@ object Wallpaper {
                 tmp.delete()
                 return false
             }
-            if (target.exists()) target.delete()
-            tmp.renameTo(target)
+            // F21: only drop the old wallpaper once the new one is
+            // known-good, and check the rename result.
+            val bak = File(context.filesDir, "$FILE_NAME.bak")
+            if (target.exists()) {
+                try { target.copyTo(bak, overwrite = true) } catch (_: Exception) {}
+                target.delete()
+            }
+            if (!tmp.renameTo(target)) {
+                try { if (bak.exists()) bak.copyTo(target, overwrite = true) } catch (_: Exception) {}
+                tmp.delete()
+                return false
+            }
+            try { bak.delete() } catch (_: Exception) {}
             true
         } catch (_: Exception) {
             try { tmp.delete() } catch (_: Exception) {}
@@ -131,7 +149,7 @@ object Wallpaper {
 
     /** Bump when the bundled art itself changes, so stale cache
      * copies from an older art set are abandoned. */
-    private const val THEME_WP_REV = 1
+    private const val THEME_WP_REV = 4 // TV 七色换色边缘重做（2026-12-16）
 
     private fun themeFile(context: Context, asset: String): File =
         File(context.cacheDir, "theme_wp_${THEME_WP_REV}_${asset.substringAfterLast('/')}")
@@ -155,14 +173,19 @@ object Wallpaper {
         return try {
             val tmp = File(target.parentFile, target.name + ".tmp")
             context.assets.open(asset).use { input ->
-                FileOutputStream(tmp).use { out -> input.copyTo(out) }
+                FileOutputStream(tmp).use { out ->
+                    IoCaps.copyCapped(input, out, 32L * 1024 * 1024)
+                }
             }
-            if (tmp.length() == 0L) {
+            if (tmp.length() == 0L || !IoCaps.fileHasImageMagic(tmp)) {
                 tmp.delete()
                 return null
             }
             if (target.exists()) target.delete()
-            tmp.renameTo(target)
+            if (!tmp.renameTo(target)) {
+                tmp.delete()
+                return null
+            }
             target.takeIf { it.exists() && it.length() > 0 }
         } catch (_: Exception) {
             null
@@ -358,16 +381,38 @@ fun WallpaperBackground(file: File?, themeId: Int = -1, isLight: Boolean, blurLe
                 if (liveBlur) Modifier.blur(radiusDp.dp) else Modifier
             )
         )
-        Box(
-            Modifier.fillMaxSize().background(
-                // v0.15.28: bundled theme art was composed with a
-                // calm lower half for exactly this job, so it gets a
-                // lighter veil than a user's own photo — heavy
-                // veiling would crush the art (and grey out the
-                // light 小极·银白 palette under its wash).
-                if (isLight) Color(0xFFF6F7F9).copy(alpha = if (bundled) 0.65f else 0.80f)
-                else Color.Black.copy(alpha = if (bundled) 0.40f else 0.55f)
+        // TV 版背景层重构（0.1.3-tv，用户反馈「主题看不见」）：
+        // 清晰原图（模糊默认关，见 Prefs）＋渐变压暗——顶部标题区
+        // 与底部货架区压得住字（黑罩 0.68/0.58，亮天空上白字实算
+        // ≥4.5:1），中段 0.48 让小极与海面透出来。不重模糊。
+        if (com.haodaer.cinema.core.Prefs.isTv && bundled) {
+            Box(
+                Modifier.fillMaxSize().background(
+                    androidx.compose.ui.graphics.Brush.verticalGradient(
+                        if (isLight) listOf(
+                            Color(0xFFF6F7F9).copy(alpha = 0.72f),
+                            Color(0xFFF6F7F9).copy(alpha = 0.52f),
+                            Color(0xFFF6F7F9).copy(alpha = 0.66f)
+                        ) else listOf(
+                            Color.Black.copy(alpha = 0.68f),
+                            Color.Black.copy(alpha = 0.48f),
+                            Color.Black.copy(alpha = 0.58f)
+                        )
+                    )
+                )
             )
-        )
+        } else {
+            Box(
+                Modifier.fillMaxSize().background(
+                    // v0.15.28: bundled theme art was composed with a
+                    // calm lower half for exactly this job, so it gets a
+                    // lighter veil than a user's own photo — heavy
+                    // veiling would crush the art (and grey out the
+                    // light 小极·银白 palette under its wash).
+                    if (isLight) Color(0xFFF6F7F9).copy(alpha = if (bundled) 0.65f else 0.80f)
+                    else Color.Black.copy(alpha = if (bundled) 0.40f else 0.55f)
+                )
+            )
+        }
     }
 }

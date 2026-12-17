@@ -3,10 +3,14 @@ package com.haodaer.cinema.core
 import android.content.Context
 import android.os.Build
 import java.io.File
-import java.text.SimpleDateFormat
-import java.util.Date
+import java.io.RandomAccessFile
+import java.time.LocalDateTime
+import java.time.format.DateTimeFormatter
 import java.util.Locale
-import java.util.concurrent.Executors
+import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * v0.14.3 diagnostic log — designed to be handed to an AI (or a
@@ -31,10 +35,22 @@ object DiagLog {
     private const val FILE_NAME = "diag_log.txt"
     private const val CAP_BYTES = 2L * 1024 * 1024
     private const val KEEP_BYTES = 1L * 1024 * 1024
-    private val writer = Executors.newSingleThreadExecutor { r ->
-        Thread(r, "diaglog").apply { isDaemon = true }
+    // Bug-hunt C12 / TV F21: bounded queue (a log storm drops lines
+    // instead of eating memory; the drop count is written into the
+    // log itself) and an immutable formatter (SimpleDateFormat is
+    // not thread-safe and log() formats on the calling thread).
+    private val dropped = AtomicLong(0)
+    private val writer = ThreadPoolExecutor(
+        1, 1, 0L, TimeUnit.MILLISECONDS, ArrayBlockingQueue(512)
+    ) { r -> Thread(r, "diaglog").apply { isDaemon = true } }.apply {
+        setRejectedExecutionHandler { _, _ -> dropped.incrementAndGet() }
     }
-    private val tsFmt = SimpleDateFormat("MM-dd HH:mm:ss", Locale.CHINA)
+    private val tsFmt = DateTimeFormatter.ofPattern("MM-dd HH:mm:ss", Locale.CHINA)
+    private fun now(): String = tsFmt.format(LocalDateTime.now())
+    /** One line is capped so a single huge message cannot blow the
+     * file far past its rolling cap between trims. */
+    private fun capMsg(msg: String): String =
+        if (msg.length <= 8192) msg else msg.take(8192) + "…（截断）"
     @Volatile private var appCtx: Context? = null
     private var writesSinceTrim = 0
 
@@ -87,7 +103,7 @@ object DiagLog {
     fun log(tag: String, msg: String) {
         val ctx = appCtx ?: return
         try {
-            val line = "[${tsFmt.format(Date())}][$tag] $msg\n"
+            val line = "[${now()}][$tag] ${capMsg(msg)}\n"
             enqueue(ctx, line)
         } catch (_: Exception) {
         }
@@ -99,7 +115,7 @@ object DiagLog {
     fun logNow(tag: String, msg: String) {
         val ctx = appCtx ?: return
         try {
-            file(ctx).appendText("[${tsFmt.format(Date())}][$tag] $msg\n")
+            file(ctx).appendText("[${now()}][$tag] ${capMsg(msg)}\n")
         } catch (_: Exception) {
         }
     }
@@ -108,22 +124,15 @@ object DiagLog {
         writer.execute {
             try {
                 val f = file(context)
+                val d = dropped.getAndSet(0)
+                if (d > 0) f.appendText("[${now()}][日志] 队列满，已丢弃 $d 行\n")
                 f.appendText(text)
                 // Rolling cap: checked every ~200 writes so the check
                 // itself costs nothing measurable; keeps the newest
                 // ~1MB, cut at a line boundary.
                 if (++writesSinceTrim >= 200) {
                     writesSinceTrim = 0
-                    if (f.length() > CAP_BYTES) {
-                        val bytes = f.readBytes()
-                        var cut = bytes.size - KEEP_BYTES.toInt()
-                        while (cut < bytes.size && bytes[cut] != '\n'.code.toByte()) cut++
-                        if (cut < bytes.size) cut++
-                        val tail = bytes.copyOfRange(cut.coerceIn(0, bytes.size), bytes.size)
-                        val tmp = File(context.filesDir, "$FILE_NAME.tmp")
-                        tmp.writeBytes("（旧日志已按 2MB 上限滚动截断）\n".toByteArray() + tail)
-                        tmp.renameTo(f)
-                    }
+                    if (f.length() > CAP_BYTES) trimToTail(context, f)
                 }
             } catch (_: Exception) {
             }
@@ -136,16 +145,53 @@ object DiagLog {
         return try {
             val f = file(context)
             if (!f.exists()) return ""
-            val bytes = f.readBytes()
-            if (bytes.size <= maxBytes) String(bytes)
-            else {
-                var start = bytes.size - maxBytes
-                while (start < bytes.size && bytes[start] != '\n'.code.toByte()) start++
-                if (start < bytes.size) start++
-                "（只显示最近部分，全文请导出）\n" + String(bytes, start, bytes.size - start)
+            // Tail read only: never load the whole file (it can be
+            // far past cap if a writer ran away before a trim).
+            RandomAccessFile(f, "r").use { raf ->
+                val len = raf.length()
+                val want = minOf(len, maxBytes.toLong()).toInt()
+                val bytes = ByteArray(want)
+                raf.seek(len - want)
+                raf.readFully(bytes)
+                if (len <= maxBytes) String(bytes, Charsets.UTF_8)
+                else {
+                    var start = 0
+                    while (start < bytes.size && bytes[start] != '\n'.code.toByte()) start++
+                    if (start < bytes.size) start++
+                    "（只显示最近部分，全文请导出）\n" +
+                        String(bytes, start, bytes.size - start, Charsets.UTF_8)
+                }
             }
         } catch (_: Exception) {
             ""
+        }
+    }
+
+    /** Streaming rolling trim: copy only the newest [KEEP_BYTES]
+     * (cut at a line boundary) to a temp file and rename over. */
+    private fun trimToTail(context: Context, f: File) {
+        val tmp = File(context.filesDir, "$FILE_NAME.tmp")
+        RandomAccessFile(f, "r").use { raf ->
+            val len = raf.length()
+            var start = (len - KEEP_BYTES).coerceAtLeast(0)
+            raf.seek(start)
+            // Advance to just past the next newline.
+            var b = raf.read()
+            while (b != -1 && b != '\n'.code) { start++; b = raf.read() }
+            if (b == '\n'.code) start++
+            raf.seek(start)
+            tmp.outputStream().use { out ->
+                out.write("（旧日志已按 2MB 上限滚动截断）\n".toByteArray(Charsets.UTF_8))
+                val buf = ByteArray(64 * 1024)
+                while (true) {
+                    val n = raf.read(buf)
+                    if (n < 0) break
+                    out.write(buf, 0, n)
+                }
+            }
+        }
+        if (!tmp.renameTo(f)) {
+            try { tmp.delete() } catch (_: Exception) {}
         }
     }
 

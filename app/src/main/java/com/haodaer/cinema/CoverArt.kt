@@ -212,7 +212,14 @@ object CoverArt {
         return gate.withPermit {
             withContext(Dispatchers.IO) {
                 val k = key(item)
-                cachedFile(context, item)?.let { cached ->
+                // Bug-hunt C6: a cached file that is not really an
+                // image (an HTML error page saved by an older build)
+                // is evicted and the chain re-runs instead of
+                // showing blank forever.
+                cachedFile(context, item)?.takeIf { f ->
+                    if (IoCaps.fileHasImageMagic(f)) true
+                    else { try { f.delete() } catch (_: Exception) {}; false }
+                }?.let { cached ->
                     // v0.14: a frame-grab poster yields to a REAL poster
                     // file that appeared next to the video later — one
                     // cheap local probe (no network), then the cache
@@ -344,7 +351,7 @@ object CoverArt {
                     chainThrew = true
                     false
                 }
-                if (ok && out.isFile && out.length() > 0 && renameInto(out, finalFile)) {
+                if (ok && out.isFile && out.length() > 0 && IoCaps.fileHasImageMagic(out) && renameInto(out, finalFile)) {
                     miss.delete()
                     writeOrigin(context, item, if (fromFrame) "frame" else "art")
                     if (!fromFrame) deleteFrameGroup(context, item)
@@ -595,7 +602,8 @@ object CoverArt {
      */
     suspend fun prefetch(context: Context, items: List<VideoItem>, sources: List<MediaSource>) {
         val queue = java.util.concurrent.ConcurrentLinkedQueue(
-            items.filter { cachedFile(context, it) == null }
+            items.distinctBy { it.sourceId + "|" + it.uri }
+                .filter { cachedFile(context, it) == null }
         )
         coroutineScope {
             repeat(6) {
@@ -603,7 +611,9 @@ object CoverArt {
                     while (true) {
                         val item = queue.poll() ?: break
                         while (PlaybackActivityTracker.alive > 0) delay(2000)
-                        try { resolve(context, item, sources) } catch (e: Exception) { /* keep going */ }
+                        try { resolve(context, item, sources) }
+                        catch (e: kotlinx.coroutines.CancellationException) { throw e }
+                        catch (e: Exception) { /* keep going */ }
                     }
                 }
             }
@@ -641,10 +651,13 @@ object CoverArt {
                 )?.use { it.moveToFirst() } == true
                 if (!exists) continue
                 val copied = context.contentResolver.openInputStream(candUri)?.use { input ->
-                    FileOutputStream(out).use { o -> input.copyTo(o) }
+                    FileOutputStream(out).use { o ->
+                        IoCaps.copyCapped(input, o, IoCaps.POSTER_MAX)
+                    }
                     true
                 } ?: false
-                if (copied && out.length() > 0) return true
+                if (copied && out.length() > 0 && IoCaps.fileHasImageMagic(out)) return true
+                try { out.delete() } catch (_: Exception) {}
             } catch (e: Exception) {
                 // try the next candidate name
             }
@@ -690,7 +703,8 @@ object CoverArt {
                 } finally {
                     try { f.close() } catch (_: Exception) {}
                 }
-                if (out.length() > 0) return true
+                if (out.length() > 0 && IoCaps.fileHasImageMagic(out)) return true
+                try { out.delete() } catch (_: Exception) {}
             }
         }
         return false
@@ -800,7 +814,7 @@ object CoverArt {
                     conn.setRequestProperty("Referer", "https://movie.douban.com/")
                     val code = conn.responseCode
                     val stream = if (code in 200..299) conn.inputStream else conn.errorStream
-                    val text = stream?.bufferedReader()?.readText()
+                    val text = IoCaps.streamText(stream)
                     DiagLog.log("豆瓣", "形状$name HTTP $code 长度=${text?.length ?: 0}")
                     if (code in 200..299) text else null
                 }
@@ -812,7 +826,7 @@ object CoverArt {
                         b.header("Referer", "https://movie.douban.com/")
                     }
                     client.newCall(b.build()).execute().use { resp ->
-                        val text = resp.body?.string()
+                        val text = IoCaps.bodyText(resp.body)
                         DiagLog.log("豆瓣", "形状$name HTTP ${resp.code} 长度=${text?.length ?: 0}")
                         if (resp.isSuccessful) text else null
                     }
@@ -916,7 +930,7 @@ object CoverArt {
     private fun showMissedRecently(context: Context, item: VideoItem): Boolean {
         val k = showKey(item) ?: return false
         return try {
-            val obj = JSONObject(showMissFile(context).readText())
+            val obj = JSONObject(IoCaps.readSidecarText(showMissFile(context)) ?: "{}")
             val ts = obj.optLong(k, 0L)
             ts > 0 && System.currentTimeMillis() - ts < SHOW_MISS_TTL_MS
         } catch (_: Exception) {
@@ -930,7 +944,7 @@ object CoverArt {
             try {
                 val f = showMissFile(context)
                 val obj = try {
-                    JSONObject(f.readText())
+                    JSONObject(IoCaps.readSidecarText(f) ?: "{}")
                 } catch (_: Exception) {
                     JSONObject()
                 }
@@ -944,7 +958,7 @@ object CoverArt {
                     if (now - obj.optLong(key, 0L) > SHOW_MISS_TTL_MS) dead.add(key)
                 }
                 dead.forEach { obj.remove(it) }
-                f.writeText(obj.toString())
+                IoCaps.writeTextAtomic(f, obj.toString())
             } catch (_: Exception) {
             }
         }
@@ -970,12 +984,12 @@ object CoverArt {
             try {
                 val f = showHitFile(context)
                 val obj = try {
-                    JSONObject(f.readText())
+                    JSONObject(IoCaps.readSidecarText(f) ?: "{}")
                 } catch (_: Exception) {
                     JSONObject()
                 }
                 obj.put(k, JSONObject().put("u", url).put("t", System.currentTimeMillis()))
-                f.writeText(obj.toString())
+                IoCaps.writeTextAtomic(f, obj.toString())
                 DiagLog.log("海报", "剧级备忘：记下《${item.showName?.take(20)}》的在线海报，后续集直接复用")
             } catch (_: Exception) {
             }
@@ -985,7 +999,7 @@ object CoverArt {
     private fun showHitUrl(context: Context, item: VideoItem): String? {
         val k = showKey(item) ?: return null
         return try {
-            val entry = JSONObject(showHitFile(context).readText()).optJSONObject(k)
+            val entry = JSONObject(IoCaps.readSidecarText(showHitFile(context)) ?: "{}").optJSONObject(k)
                 ?: return null
             val t = entry.optLong("t", 0L)
             if (t <= 0 || System.currentTimeMillis() - t > SHOW_HIT_TTL_MS) return null
@@ -1000,9 +1014,9 @@ object CoverArt {
         synchronized(showHitLock) {
             try {
                 val f = showHitFile(context)
-                val obj = JSONObject(f.readText())
+                val obj = JSONObject(IoCaps.readSidecarText(f) ?: "{}")
                 obj.remove(k)
-                f.writeText(obj.toString())
+                IoCaps.writeTextAtomic(f, obj.toString())
             } catch (_: Exception) {
             }
         }
@@ -1023,7 +1037,7 @@ object CoverArt {
     fun showDoubanId(context: Context, item: VideoItem): String? {
         val k = showKey(item) ?: return null
         return try {
-            val entry = JSONObject(showIdFile(context).readText()).optJSONObject(k)
+            val entry = JSONObject(IoCaps.readSidecarText(showIdFile(context)) ?: "{}").optJSONObject(k)
                 ?: return null
             val t = entry.optLong("t", 0L)
             if (t <= 0 || System.currentTimeMillis() - t > SHOW_HIT_TTL_MS) return null
@@ -1040,12 +1054,12 @@ object CoverArt {
             try {
                 val f = showIdFile(context)
                 val obj = try {
-                    JSONObject(f.readText())
+                    JSONObject(IoCaps.readSidecarText(f) ?: "{}")
                 } catch (_: Exception) {
                     JSONObject()
                 }
                 obj.put(k, JSONObject().put("i", id).put("t", System.currentTimeMillis()))
-                f.writeText(obj.toString())
+                IoCaps.writeTextAtomic(f, obj.toString())
                 DiagLog.log("海报", "剧级备忘：记下《${item.showName?.take(20)}》的豆瓣 id，后续集详情页直接复用")
             } catch (_: Exception) {
             }
@@ -1724,6 +1738,10 @@ object CoverArt {
      * yields nothing readable.
      */
     fun techInfo(context: Context, item: VideoItem, source: MediaSource?): TechInfo? {
+        // E3: a recently-failed probe is not retried for a while —
+        // the background duration filler used to re-probe every bad
+        // file / offline NAS entry on every library change.
+        if (!DurationCache.shouldProbe(item.uri)) return null
         val retriever = MediaMetadataRetriever()
         var mds: MediaDataSource? = null
         try {
@@ -1766,9 +1784,13 @@ object CoverArt {
             // v0.14.4: every real probe feeds the duration cache
             // that backs the 时长 library sort.
             if (durationMs > 0) DurationCache.put(context, item.uri, durationMs)
-            if (durationMs <= 0 && w <= 0) return null
+            if (durationMs <= 0 && w <= 0) {
+                DurationCache.noteProbeFailed(item.uri)
+                return null
+            }
             return TechInfo(durationMs, w, h, bitrate, frameRate, colorLabel)
         } catch (e: Exception) {
+            DurationCache.noteProbeFailed(item.uri)
             return null
         } finally {
             try { mds?.close() } catch (_: Exception) {}
@@ -1797,7 +1819,7 @@ object CoverArt {
             .build()
         return try {
             client.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) null else resp.body?.string()
+                if (!resp.isSuccessful) null else IoCaps.bodyText(resp.body)
             }
         } catch (e: Exception) {
             null
@@ -1814,7 +1836,7 @@ object CoverArt {
             .build()
         return try {
             onlineHttp.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) null else resp.body?.string()
+                if (!resp.isSuccessful) null else IoCaps.bodyText(resp.body)
             }
         } catch (e: Exception) {
             null
@@ -1836,10 +1858,20 @@ object CoverArt {
             client.newCall(req).execute().use { resp ->
                 val body = resp.body
                 if (!resp.isSuccessful || body == null) return false
-                FileOutputStream(out).use { o -> body.byteStream().copyTo(o) }
-                out.length() > 0
+                // Bug-hunt C6: stream with an 8MB ceiling (same as
+                // the SMB poster path) and verify image magic, so
+                // a huge file or a 200 HTML error page is never
+                // cached as a poster.
+                if (body.contentLength() > IoCaps.POSTER_MAX) return false
+                FileOutputStream(out).use { o ->
+                    IoCaps.copyCapped(body.byteStream(), o, IoCaps.POSTER_MAX)
+                }
+                val ok = out.length() > 0 && IoCaps.fileHasImageMagic(out)
+                if (!ok) try { out.delete() } catch (_: Exception) {}
+                ok
             }
         } catch (e: Exception) {
+            try { out.delete() } catch (_: Exception) {}
             false
         }
     }
@@ -1860,6 +1892,28 @@ object DurationCache {
     @Volatile
     private var map: MutableMap<String, Long>? = null
 
+    // E3/F9: puts are debounced into one atomic write instead of
+    // rewriting the whole file per probed item (O(n^2) IO on a
+    // large library, and a wide corruption window).
+    private val flusher = java.util.concurrent.Executors.newSingleThreadScheduledExecutor { r ->
+        Thread(r, "duration-cache").apply { isDaemon = true }
+    }
+    @Volatile private var flushPending: java.util.concurrent.ScheduledFuture<*>? = null
+    private val probeFailedAt = java.util.concurrent.ConcurrentHashMap<String, Long>()
+    private const val PROBE_FAIL_TTL_MS = 10L * 60 * 1000
+
+    fun shouldProbe(uri: String): Boolean {
+        val at = probeFailedAt[uri] ?: return true
+        if (System.currentTimeMillis() - at < PROBE_FAIL_TTL_MS) return false
+        probeFailedAt.remove(uri)
+        return true
+    }
+
+    fun noteProbeFailed(uri: String) {
+        if (probeFailedAt.size > 4096) probeFailedAt.clear()
+        probeFailedAt[uri] = System.currentTimeMillis()
+    }
+
     @Synchronized
     private fun ensureLoaded(context: Context): MutableMap<String, Long> {
         map?.let { return it }
@@ -1867,7 +1921,7 @@ object DurationCache {
         try {
             val f = File(context.filesDir, FILE_NAME)
             if (f.isFile) {
-                val obj = JSONObject(f.readText())
+                val obj = JSONObject(IoCaps.readSidecarText(f) ?: "{}")
                 val keys = obj.keys()
                 while (keys.hasNext()) {
                     val k = keys.next()
@@ -1892,13 +1946,23 @@ object DurationCache {
         val m = ensureLoaded(context)
         if (m[uri] == durationMs) return
         m[uri] = durationMs
-        try {
-            val obj = JSONObject()
-            for ((k, v) in m) obj.put(k, v)
-            File(context.filesDir, FILE_NAME).writeText(obj.toString())
-        } catch (_: Exception) {
-            // A failed cache write must never disturb the probe.
-        }
+        probeFailedAt.remove(uri)
+        val appCtx = context.applicationContext
+        flushPending?.cancel(false)
+        flushPending = try {
+            flusher.schedule({
+                try {
+                    val snapshot = synchronized(this@DurationCache) {
+                        HashMap(ensureLoaded(appCtx))
+                    }
+                    val obj = JSONObject()
+                    for ((k, v) in snapshot) obj.put(k, v)
+                    IoCaps.writeTextAtomic(File(appCtx.filesDir, FILE_NAME), obj.toString())
+                } catch (_: Exception) {
+                    // A failed cache write must never disturb the probe.
+                }
+            }, 2, java.util.concurrent.TimeUnit.SECONDS)
+        } catch (_: Exception) { null }
     }
 }
 

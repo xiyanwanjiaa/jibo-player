@@ -65,6 +65,60 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 
+
+/**
+ * Bug-hunt F24 (TV) / F12: address hygiene for hand-typed sources.
+ * Users paste a full smb:// address into the host box, and share /
+ * sub-path names routinely carry spaces, '#', '?' or '%' — splicing
+ * them raw into the root string makes Uri.parse truncate or shift
+ * the path segments, so the scan silently walks the wrong folder.
+ * Hosts get their scheme/authority noise stripped; every path
+ * segment is Uri.encode'd (parseSmbRoot's pathSegments decodes).
+ */
+internal fun cleanSmbHost(raw: String): String {
+    var h = raw.trim()
+    val scheme = h.indexOf("://")
+    if (scheme >= 0) h = h.substring(scheme + 3)
+    h = h.substringBefore('/').substringAfterLast('@').trim()
+    // Bare IPv6 literal (no brackets, several colons): bracket it so
+    // Uri.parse can tell host from port. host:port stays as typed.
+    if (!h.startsWith("[") && h.count { it == ':' } >= 2) h = "[$h]"
+    return h
+}
+
+internal fun smbHostValid(host: String): Boolean =
+    host.isNotEmpty() && host.none { it.isWhitespace() || it == '?' || it == '#' || it == '\\' }
+
+internal fun buildSmbRoot(host: String, share: String, subPath: String): String = buildString {
+    append("smb://").append(cleanSmbHost(host)).append('/').append(Uri.encode(share.trim().trim('/')))
+    subPath.trim().trim('/').split('/').filter { it.isNotEmpty() }
+        .forEach { append('/').append(Uri.encode(it)) }
+}
+
+/**
+ * WebDAV address hygiene: require http/https + a real host, and
+ * percent-encode spaces / non-ASCII (Chinese folder names) that
+ * OkHttp would otherwise reject with a bare IllegalArgumentException.
+ * Existing %XX escapes pass through untouched (no double-encoding).
+ * Returns null when the address is not a usable WebDAV root.
+ */
+internal fun normalizeDavUrl(raw: String): String? {
+    val t = raw.trim()
+    if (t.isEmpty()) return null
+    val u = Uri.parse(t)
+    val scheme = u.scheme?.lowercase()
+    if (scheme != "http" && scheme != "https") return null
+    if (u.host.isNullOrEmpty()) return null
+    val sb = StringBuilder()
+    for (ch in t) {
+        if (ch.code in 33..126 && ch !in "\"<>\\^`{|}") sb.append(ch)
+        else for (b in ch.toString().toByteArray(Charsets.UTF_8)) {
+            sb.append('%').append(String.format("%02X", b.toInt() and 0xFF))
+        }
+    }
+    return sb.toString()
+}
+
 /**
  * v0.14 (F/E): the add chooser every page's 「添加」 opens. Routes:
  * pick a local folder, browse the LAN for SMB, hand-fill an SMB share
@@ -190,7 +244,7 @@ fun SmbSourceDialog(onDismiss: () -> Unit, onAdd: (MediaSource) -> Unit, default
     var passAuto by remember { mutableStateOf(false) }
     var formNote by remember { mutableStateOf<String?>(null) }
     LaunchedEffect(host, share) {
-        val found = SmbCreds.lookup(context, host.trim(), share.trim().ifEmpty { null })
+        val found = SmbCreds.lookup(context, cleanSmbHost(host), share.trim().ifEmpty { null })
         if (found != null) {
             if ((pass.isEmpty() || passAuto) && (user.isBlank() || user == found.first)) {
                 user = found.first
@@ -220,6 +274,10 @@ fun SmbSourceDialog(onDismiss: () -> Unit, onAdd: (MediaSource) -> Unit, default
                     Spacer(Modifier.height(6.dp))
                     Text(it, color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 12.sp)
                 }
+                if (host.isNotBlank() && !smbHostValid(cleanSmbHost(host))) {
+                    Spacer(Modifier.height(6.dp))
+                    Text("服务器地址格式不对：只填 IP 或主机名（可带 :端口），不要带路径。", color = MaterialTheme.colorScheme.error, fontSize = 12.sp)
+                }
                 Spacer(Modifier.height(10.dp))
                 Text("归属（这个源里的视频算电影还是剧集）", color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 13.sp)
                 Spacer(Modifier.height(6.dp))
@@ -228,14 +286,10 @@ fun SmbSourceDialog(onDismiss: () -> Unit, onAdd: (MediaSource) -> Unit, default
         },
         confirmButton = {
             TextButton(
-                enabled = host.isNotBlank() && share.isNotBlank(),
+                enabled = smbHostValid(cleanSmbHost(host)) && share.isNotBlank(),
                 onClick = {
-                    val sub = path.trim().trim('/')
-                    val root = buildString {
-                        append("smb://").append(host.trim()).append('/').append(share.trim())
-                        if (sub.isNotEmpty()) append('/').append(sub)
-                    }
-                    val label = name.ifBlank { "${host.trim()} / ${share.trim()}" }
+                    val root = buildSmbRoot(host, share, path)
+                    val label = name.ifBlank { "${cleanSmbHost(host)} / ${share.trim()}" }
                     onAdd(MediaSource(Sources.newId(), SourceType.SMB, label, root, user.trim(), pass, kind))
                 }
             ) { Text("添加", color = MaterialTheme.colorScheme.primary) }
@@ -259,18 +313,25 @@ fun DavSourceDialog(onDismiss: () -> Unit, onAdd: (MediaSource) -> Unit, default
     var scanning by remember { mutableStateOf(true) }
     var candidates by remember { mutableStateOf<List<DavCandidate>>(emptyList()) }
     var scanNote by remember { mutableStateOf<String?>(null) }
+    // Bug-hunt E4: request generations — a slow earlier scan/browse
+    // must never land after a newer one and overwrite its state.
+    var scanGen by remember { mutableIntStateOf(0) }
     fun startDavScan() {
+        val gen = ++scanGen
         scanning = true
         scanNote = null
         scope.launch {
             val prefix = SmbDiscovery.localSubnetPrefix()
+            if (gen != scanGen) return@launch
             if (prefix == null) {
                 scanNote = "没检测到局域网，请先连上家里的 WiFi"
                 scanning = false
                 return@launch
             }
-            candidates = DavDiscovery.scan(prefix)
-            if (candidates.isEmpty()) scanNote = "没发现 WebDAV 服务，也可以手动输入地址"
+            val found = DavDiscovery.scan(prefix)
+            if (gen != scanGen) return@launch
+            candidates = found
+            if (found.isEmpty()) scanNote = "没发现 WebDAV 服务，也可以手动输入地址"
             scanning = false
         }
     }
@@ -289,24 +350,35 @@ fun DavSourceDialog(onDismiss: () -> Unit, onAdd: (MediaSource) -> Unit, default
     var browseDirUrls by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
     var browseBusy by remember { mutableStateOf(false) }
     var browseError by remember { mutableStateOf<String?>(null) }
+    var davUrlError by remember { mutableStateOf<String?>(null) }
+    var browseGen by remember { mutableIntStateOf(0) }
     fun loadBrowse(dirUrl: String) {
         val src = browseSource ?: return
+        val gen = ++browseGen
         browseBusy = true
         browseError = null
         scope.launch {
             try {
                 val listing = withContext(Dispatchers.IO) { Browser.listDav(src, dirUrl, "") }
+                if (gen != browseGen) return@launch
                 browseDirs = listing.dirs
                 browseDirUrls = listing.davDirUrls
                 browseUrl = dirUrl
             } catch (e: Exception) {
+                if (e is kotlinx.coroutines.CancellationException) throw e
+                if (gen != browseGen) return@launch
                 browseError = e.message ?: "连不上这个地址"
             }
-            browseBusy = false
+            if (gen == browseGen) browseBusy = false
         }
     }
     fun startBrowse() {
-        val root = url.trim()
+        val root = normalizeDavUrl(url)
+        if (root == null) {
+            davUrlError = "地址格式不对：要以 http:// 或 https:// 开头并带主机名，如 https://192.168.2.10:8443/dav"
+            return
+        }
+        davUrlError = null
         val label = name.ifBlank { Uri.parse(root).host ?: root }
         browseSource = MediaSource(Sources.newId(), SourceType.WEBDAV, label, root, user.trim(), pass, kind)
         browseRoot = root
@@ -345,7 +417,7 @@ fun DavSourceDialog(onDismiss: () -> Unit, onAdd: (MediaSource) -> Unit, default
                     }
                     Spacer(Modifier.height(10.dp))
                     Row {
-                        TextButton(onClick = { browsing = false }) { Text("返回", color = MaterialTheme.colorScheme.onSurfaceVariant) }
+                        TextButton(onClick = { browseGen++; browseBusy = false; browsing = false }) { Text("返回", color = MaterialTheme.colorScheme.onSurfaceVariant) }
                         Spacer(Modifier.weight(1f))
                         TextButton(
                             enabled = !browseBusy,
@@ -367,7 +439,10 @@ fun DavSourceDialog(onDismiss: () -> Unit, onAdd: (MediaSource) -> Unit, default
             } else {
             Column {
                 Field("名称（可不填）", name) { name = it }
-                Field("地址，如 https://192.168.2.10:8443/dav", url) { url = it }
+                Field("地址，如 https://192.168.2.10:8443/dav", url) { url = it; davUrlError = null }
+                davUrlError?.let {
+                    Text(it, color = MaterialTheme.colorScheme.error, fontSize = 12.sp, modifier = Modifier.padding(vertical = 2.dp))
+                }
                 if (scanning) {
                     Text("正在扫描局域网里的 WebDAV…", color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 12.sp, modifier = Modifier.padding(vertical = 2.dp))
                 } else if (candidates.isNotEmpty()) {
@@ -397,7 +472,7 @@ fun DavSourceDialog(onDismiss: () -> Unit, onAdd: (MediaSource) -> Unit, default
                 Spacer(Modifier.height(10.dp))
                 Text("建议先浏览、选好文件夹再添加——直接「添加」会以该地址为根，全量入库。", color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 12.sp)
                 TextButton(
-                    enabled = url.isNotBlank(),
+                    enabled = normalizeDavUrl(url) != null,
                     onClick = { startBrowse() }
                 ) { Text("浏览选文件夹…", color = MaterialTheme.colorScheme.primary, fontSize = 14.sp) }
             }
@@ -406,9 +481,9 @@ fun DavSourceDialog(onDismiss: () -> Unit, onAdd: (MediaSource) -> Unit, default
         confirmButton = {
             if (!browsing) {
             TextButton(
-                enabled = url.isNotBlank(),
+                enabled = normalizeDavUrl(url) != null,
                 onClick = {
-                    val root = url.trim()
+                    val root = normalizeDavUrl(url) ?: return@TextButton
                     val label = name.ifBlank { Uri.parse(root).host ?: root }
                     onAdd(MediaSource(Sources.newId(), SourceType.WEBDAV, label, root, user.trim(), pass, kind))
                 }
@@ -463,18 +538,23 @@ fun SmbBrowser(onDone: (MediaSource) -> Unit, onCancel: () -> Unit, defaultKind:
     // v0.14 (C): kind chosen on the folder stage, before adding.
     var kind by remember { mutableStateOf(defaultKind) }
 
+    var scanGen by remember { mutableIntStateOf(0) }
     fun startScan() {
+        val gen = ++scanGen
         scanning = true
         scanNote = null
         scope.launch {
             val prefix = SmbDiscovery.localSubnetPrefix()
+            if (gen != scanGen) return@launch
             if (prefix == null) {
                 scanNote = "没检测到局域网，请先连上家里的 WiFi"
                 scanning = false
                 return@launch
             }
-            hosts = SmbDiscovery.scanHosts(prefix)
-            if (hosts.isEmpty()) scanNote = "没扫到开着 SMB 的设备（也可以手动输入地址）"
+            val found = SmbDiscovery.scanHosts(prefix)
+            if (gen != scanGen) return@launch
+            hosts = found
+            if (found.isEmpty()) scanNote = "没扫到开着 SMB 的设备（也可以手动输入地址）"
             scanning = false
         }
     }
@@ -486,7 +566,7 @@ fun SmbBrowser(onDone: (MediaSource) -> Unit, onCancel: () -> Unit, defaultKind:
     // stored account) — a deliberately different typed user means
     // "another account", and the form is left alone.
     fun applyCredsLookup() {
-        val found = SmbCreds.lookup(context, host.trim(), shareName.trim().ifEmpty { null })
+        val found = SmbCreds.lookup(context, cleanSmbHost(host), shareName.trim().ifEmpty { null })
         if (found != null) {
             if ((pass.isEmpty() || passAuto) && (user.isBlank() || user == found.first)) {
                 user = found.first
@@ -504,50 +584,72 @@ fun SmbBrowser(onDone: (MediaSource) -> Unit, onCancel: () -> Unit, defaultKind:
         if (stage == 1) applyCredsLookup()
     }
 
+    // Bug-hunt E4: generation + captured arguments. Rapid folder
+    // taps / back navigation used to let a slow earlier listing land
+    // last and overwrite the current directory (and curPath was read
+    // inside the IO lambda, so it could name a different folder than
+    // the one the request was issued for).
+    var loadGen by remember { mutableIntStateOf(0) }
     fun loadDirs() {
+        val gen = ++loadGen
+        val reqHost = cleanSmbHost(host)
+        val reqShare = shareName.trim()
+        val reqUser = user.trim()
+        val reqPass = pass
+        val reqPath = curPath
+        val reqPassAuto = passAuto
         busy = true
         error = null
         errorRaw = null
         // Persist the form (host/share/user only — never the password) for next time.
         browserPrefs.edit()
-            .putString("host", host.trim())
-            .putString("share", shareName.trim())
-            .putString("user", user.trim())
+            .putString("host", reqHost)
+            .putString("share", reqShare)
+            .putString("user", reqUser)
             .apply()
         scope.launch {
             try {
-                dirs = withContext(Dispatchers.IO) {
-                    SmbNet.listDirectories(host.trim(), shareName.trim(), user.trim(), pass, curPath)
+                // listDirectories always dials 445; a typed :port only
+                // rides along in the saved root (pre-existing limit).
+                val dialHost = if (reqHost.startsWith("[")) {
+                    reqHost.substringBefore(']') + "]"
+                } else reqHost.substringBefore(':')
+                val found = withContext(Dispatchers.IO) {
+                    SmbNet.listDirectories(dialHost.removeSurrounding("[", "]"), reqShare, reqUser, reqPass, reqPath)
                 }
+                if (gen != loadGen) return@launch
+                dirs = found
                 // v0.14.1: these credentials just worked — remember
                 // them per host so the next share/folder on this
                 // server does not ask again (SmbCreds).
-                if (user.isNotBlank()) {
-                    SmbCreds.remember(context, host.trim(), shareName.trim(), user.trim(), pass)
+                if (reqUser.isNotBlank()) {
+                    SmbCreds.remember(context, reqHost, reqShare, reqUser, reqPass)
                 }
                 passAuto = false
                 stage = 2
             } catch (e: Exception) {
-                val info = SmbErrors.info(e, shareName.trim())
+                if (e is kotlinx.coroutines.CancellationException) throw e
+                if (gen != loadGen) return@launch
+                val info = SmbErrors.info(e, reqShare, userName = reqUser)
                 error = info.main
                 errorRaw = info.raw
                 // v0.14.1: if the REUSED credentials were the ones
                 // rejected, forget them and ask again — otherwise
                 // every retry would fail with the same stored
                 // password and no explanation.
-                if (passAuto && SmbErrors.isAuthRejection(e)) {
-                    SmbCreds.forget(context, host.trim(), shareName.trim())
+                if (reqPassAuto && SmbErrors.isAuthRejection(e)) {
+                    SmbCreds.forget(context, reqHost, reqShare)
                     pass = ""
                     passAuto = false
                     formNote = "保存的账号被服务器拒绝，已清除，请重新输入。"
                 }
             } finally {
-                busy = false
+                if (gen == loadGen) busy = false
             }
         }
     }
 
-    Column(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background).padding(horizontal = 20.dp)) {
+    Column(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background).padding(horizontal = pageSidePadding())) {
         Spacer(Modifier.height(20.dp))
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text(
@@ -628,7 +730,7 @@ fun SmbBrowser(onDone: (MediaSource) -> Unit, onCancel: () -> Unit, defaultKind:
                 Spacer(Modifier.height(16.dp))
                 Button(
                     onClick = { curPath = ""; loadDirs() },
-                    enabled = host.isNotBlank() && shareName.isNotBlank() && !busy,
+                    enabled = smbHostValid(cleanSmbHost(host)) && shareName.isNotBlank() && !busy,
                     colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary),
                     modifier = Modifier.fillMaxWidth()
                 ) {
@@ -636,9 +738,8 @@ fun SmbBrowser(onDone: (MediaSource) -> Unit, onCancel: () -> Unit, defaultKind:
                 }
             }
             else -> {
-                val shown = "smb://${host.trim()}/${shareName.trim()}" +
-                    if (curPath.isEmpty()) "" else "/" + curPath.replace('\\', '/')
-                Text(shown, color = MaterialTheme.colorScheme.primary, fontSize = 14.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                val shown = buildSmbRoot(host, shareName, curPath.replace('\\', '/'))
+                Text(Uri.decode(shown), color = MaterialTheme.colorScheme.primary, fontSize = 14.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
                 Spacer(Modifier.height(12.dp))
                 Text("归属（这个文件夹里的视频算电影还是剧集）", color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 13.sp)
                 Spacer(Modifier.height(6.dp))
@@ -646,7 +747,7 @@ fun SmbBrowser(onDone: (MediaSource) -> Unit, onCancel: () -> Unit, defaultKind:
                 Spacer(Modifier.height(12.dp))
                 Button(
                     onClick = {
-                        val label = "${host.trim()} / ${shareName.trim()}" +
+                        val label = "${cleanSmbHost(host)} / ${shareName.trim()}" +
                             if (curPath.isEmpty()) "" else " / " + curPath.replace('\\', '/')
                         onDone(MediaSource(Sources.newId(), SourceType.SMB, label, shown, user.trim(), pass, kind))
                     },

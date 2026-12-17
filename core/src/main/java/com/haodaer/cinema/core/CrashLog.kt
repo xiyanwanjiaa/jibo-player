@@ -118,7 +118,7 @@ object CrashLog {
                     if (existing.isNullOrBlank()) {
                         f.writeText(text)
                     } else {
-                        f.writeText(existing + "\n=====\n" + text)
+                        f.writeText((existing + "\n=====\n" + text).takeLast(65536))
                     }
                     // v0.14.3: mirror into the diagnostic log too.
                     // v0.15.87: the mirror now carries the signal
@@ -210,7 +210,7 @@ object CrashLog {
                 if (existing.isNullOrBlank()) {
                     f.writeText(section)
                 } else {
-                    f.writeText(existing + "\n=====\n" + section)
+                    f.writeText((existing + "\n=====\n" + section).takeLast(65536))
                 }
                 DiagLog.log("崩溃", "tombstone 摘录（$fileLabel）：\n" + excerpt.take(14000))
             } else {
@@ -226,7 +226,7 @@ object CrashLog {
         val f = File(context.filesDir, FILE_NAME)
         if (!f.isFile) return null
         return try {
-            f.readText().takeIf { it.isNotBlank() }
+            f.inputStream().use { String(it.readBytes().takeLast(65536).toByteArray(), Charsets.UTF_8) }.takeIf { it.isNotBlank() }
         } catch (_: Exception) {
             null
         }
