@@ -150,7 +150,7 @@ jibo-player/
 
 FFmpeg、mpv / libmpv（GPL 构建）、Media3、NextLib、IJKPlayer、Anime4K、NanoHTTPD、smbj、Coil、OkHttp 等开源项目，完整清单与许可证见 [THIRD\_PARTY.md](THIRD_PARTY.md)。
 
-滤镜方面参考了小喵 Player，感谢其作者云起羽寒。
+开发过程中还参考了 Findroid、MX Player、mpv-android、Aniyomi 与 mpvKt，特此致谢。小喵 Player 仅在滤镜多档位上作参考，感谢其作者云起羽寒。
 
 ## 极系列
 
